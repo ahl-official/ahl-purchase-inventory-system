@@ -106,12 +106,12 @@ type FmsCell = string | number;
 interface FmsRow { rowNumber: number; data: Record<string, FmsCell>; }
 
 async function readHeaders(token: string): Promise<string[]> {
-  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A4:AA4?valueRenderOption=UNFORMATTED_VALUE`);
+  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A4:AF4?valueRenderOption=UNFORMATTED_VALUE`);
   return ((json.values?.[0] as unknown[]) || []).map((h) => String(h ?? "").trim());
 }
 
 async function readRows(token: string, headers: string[]): Promise<FmsRow[]> {
-  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A${FMS_DATA_START_ROW}:AA${FMS_DATA_END_ROW}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
+  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A${FMS_DATA_START_ROW}:AF${FMS_DATA_END_ROW}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
   const values: unknown[][] = json.values || [];
   return values.map((r, i) => {
     const data: Record<string, FmsCell> = {};
@@ -165,6 +165,7 @@ export interface FmsHandover {
   investigationNeeded: string; investigationStatus: string; investigationNotes: string;
   qtyReturned: number | null; investigationReturnTimestamp: string; qtyOutstanding: number | null;
   finalStatus: string; closedTimestamp: string;
+  type: string; brandNew: string; referenceNumber: string; length: string; size: string;
 }
 
 function mapRow(row: FmsRow): FmsHandover {
@@ -182,6 +183,8 @@ function mapRow(row: FmsRow): FmsHandover {
     investigationStatus: String(d["Investigation Status"] || ""), investigationNotes: String(d["Investigation Notes (who took it / where)"] || ""),
     qtyReturned: num(d["Qty Returned to Inventory"]), investigationReturnTimestamp: serialToIso(d["Investigation/Return Timestamp"]),
     qtyOutstanding: num(d["Qty Outstanding"]), finalStatus: String(d["FINAL STATUS"] || ""), closedTimestamp: serialToIso(d["Closed Timestamp"]),
+    type: String(d["Type"] || "Retail"), brandNew: String(d["Brand New"] || ""), referenceNumber: String(d["Reference Number"] || ""),
+    length: String(d["Length"] || ""), size: String(d["Size"] || ""),
   };
 }
 
@@ -193,10 +196,25 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
   const technician = String(data.technician || "").trim();
   const clientName = String(data.clientName || "").trim();
   const qtyGiven = Number(data.qtyGiven);
+  const type = String(data.type || "Retail").trim();
+  if (type !== "Retail" && type !== "Sell") throw new Error("VALIDATION: Type must be Retail or Sell.");
   if (!productId || productName.length < 2) throw new Error("VALIDATION: Select a product.");
   if (!technician) throw new Error("VALIDATION: Select a technician.");
   if (!clientName) throw new Error("VALIDATION: Record who this was handed over for.");
   if (!isFinite(qtyGiven) || qtyGiven <= 0) throw new Error("VALIDATION: Quantity must be greater than zero.");
+
+  // Selling a hair system/wig carries unit-identifying details a plain retail consumable
+  // doesn't -- required only for Sell so Retail's form stays exactly as it was.
+  const brandNew = String(data.brandNew || "").trim();
+  const referenceNumber = String(data.referenceNumber || "").trim();
+  const length = String(data.length || "").trim();
+  const size = String(data.size || "").trim();
+  if (type === "Sell") {
+    if (brandNew !== "Yes" && brandNew !== "No") throw new Error("VALIDATION: Choose whether this unit is brand new.");
+    if (!referenceNumber) throw new Error("VALIDATION: Enter the reference number.");
+    if (!length) throw new Error("VALIDATION: Enter the length.");
+    if (!size) throw new Error("VALIDATION: Enter the size.");
+  }
 
   const rowNumber = findEmptyRow(rows);
   const handoverId = `FMS-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -210,7 +228,8 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
   await writeCells(token, headers, rowNumber, {
     "Handover ID": handoverId, Date: dateToSerial(resolveTxnDate(data)), Category: String(data.category || "").trim(),
     "Investment Level": String(data.investmentLevel || "").trim(), "Product Name": productName, "Qty Given": qtyGiven,
-    Technician: technician, "Client Name": clientName, Service: String(data.service || "").trim(),
+    Technician: technician, "Client Name": clientName, Service: String(data.service || "").trim(), Type: type,
+    ...(type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
   });
 
   const deduction = await recordFmsRetailDeduction(actor, ctx, { productId, qty: qtyGiven, notes: `FMS handover for ${clientName}`, handoverId, date: data.date as string | undefined });

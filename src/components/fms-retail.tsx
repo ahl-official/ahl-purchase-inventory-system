@@ -17,6 +17,7 @@ export interface FmsHandover {
   investigationNeeded: string; investigationStatus: string; investigationNotes: string;
   qtyReturned: number | null; investigationReturnTimestamp: string; qtyOutstanding: number | null;
   finalStatus: string; closedTimestamp: string;
+  type: string; brandNew: string; referenceNumber: string; length: string; size: string;
 }
 
 function todayISO() { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; }
@@ -58,9 +59,11 @@ function Badge({ text, tone }: { text: string; tone: 'open' | 'closed' | 'blocke
 
 export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { catalogue: Catalogue; stock: { productId: string; locationBalances?: Record<string, number> }[]; locationId: string; busy: boolean; onSubmit: (action: 'fms.create' | 'fms.applied' | 'fms.billTally' | 'fms.investigate' | 'fms.return', values: object) => Promise<boolean> }) {
   const [rows, setRows] = useState<FmsHandover[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState('');
+  const [handoverType, setHandoverType] = useState<'Retail' | 'Sell'>('Retail');
   const [productId, setProductId] = useState(''), [qtyGiven, setQtyGiven] = useState(''), [technician, setTechnician] = useState(''), [otherTechnician, setOtherTechnician] = useState('');
   const [clientName, setClientName] = useState(''), [service, setService] = useState(''), [category, setCategory] = useState('');
   const [investmentLevel, setInvestmentLevel] = useState(''), [date, setDate] = useState(todayISO());
+  const [brandNew, setBrandNew] = useState(''), [referenceNumber, setReferenceNumber] = useState(''), [length, setLength] = useState(''), [size, setSize] = useState('');
   const [billForms, setBillForms] = useState<Record<string, { qty: string; billNo: string; photo: CapturedPhoto | null }>>({});
   const [investigateForms, setInvestigateForms] = useState<Record<string, { status: string; notes: string }>>({});
   const [returnForms, setReturnForms] = useState<Record<string, string>>({});
@@ -91,8 +94,11 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { ca
       if (!added.ok || !added.data) { setError(added.ok ? 'Could not add that technician.' : added.message); return; }
       technicianName = added.data.name;
     }
-    const ok = await onSubmit('fms.create', { productId: p.id, productName: p.name, qtyGiven: Number(qtyGiven), technician: technicianName, clientName, service, category, investmentLevel, date });
-    if (ok) { setProductId(''); setQtyGiven(''); setTechnician(''); setOtherTechnician(''); setClientName(''); setService(''); setCategory(''); setInvestmentLevel(''); void load(); }
+    const ok = await onSubmit('fms.create', {
+      productId: p.id, productName: p.name, qtyGiven: Number(qtyGiven), technician: technicianName, clientName, service, category, investmentLevel, date,
+      type: handoverType, ...(handoverType === 'Sell' ? { brandNew, referenceNumber, length, size } : {}),
+    });
+    if (ok) { setProductId(''); setQtyGiven(''); setTechnician(''); setOtherTechnician(''); setClientName(''); setService(''); setCategory(''); setInvestmentLevel(''); setBrandNew(''); setReferenceNumber(''); setLength(''); setSize(''); void load(); }
   };
   const submitApplied = async (handoverId: string, applied: 'Yes' | 'No') => { if (await onSubmit('fms.applied', { handoverId, applied })) void load(); };
   const submitBillTally = async (handoverId: string) => {
@@ -113,8 +119,15 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { ca
     <Panel>
       <Section title="New handover" description="Hand a retail product to a technician for a client. Tracked through billing, investigation and return in the FMS tracker." />
       <form onSubmit={submitCreate} className="p-5 sm:p-6"><fieldset disabled={busy} className="grid min-w-0 gap-5 sm:grid-cols-2 disabled:opacity-60">
+        <Field title="Type" wide><Select value={handoverType} onChange={e => setHandoverType(e.target.value as 'Retail' | 'Sell')}><option value="Retail">Retail</option><option value="Sell">Sell</option></Select></Field>
         <Field title="Product" wide><ProductPicker products={catalogue.products} vendors={catalogue.vendors} vendorId="" value={productId} required unitOf={x => x.purchaseUom} onChange={id => { setProductId(id); const prod = catalogue.products.find(x => x.id === id); if (!category) setCategory(guessFmsCategory(prod?.productType)); }} /></Field>
         {p && (available > 0 ? <p className="rounded-xl bg-brand-subtle p-3 text-sm text-brand sm:col-span-2">Available: <strong>{Number(available.toFixed(2))} {p.purchaseUom}</strong></p> : <p className="rounded-xl bg-danger-subtle p-3 text-sm text-danger sm:col-span-2">Nothing in stock here yet for this product.</p>)}
+        {handoverType === 'Sell' && p && <>
+          <Field title="Brand New"><Select required value={brandNew} onChange={e => setBrandNew(e.target.value)}><option value="">Select</option><option value="Yes">Yes</option><option value="No">No</option></Select></Field>
+          <Field title="Reference number"><TextInput required value={referenceNumber} onChange={e => setReferenceNumber(e.target.value)} /></Field>
+          <Field title="Length"><TextInput required value={length} onChange={e => setLength(e.target.value)} /></Field>
+          <Field title="Size"><TextInput required value={size} onChange={e => setSize(e.target.value)} /></Field>
+        </>}
         <Field title={`Qty given${p?.purchaseUom ? ` (${p.purchaseUom})` : ''}`}><TextInput required disabled={!!p && available <= 0} type="number" min="0.001" max={available || undefined} step="any" value={qtyGiven} onChange={e => setQtyGiven(e.target.value)} /></Field>
         <Field title="Technician"><Select required value={technician} onChange={e => setTechnician(e.target.value)}><option value="">Select technician</option>{technicians.map(t => <option key={t} value={t}>{t}</option>)}<option value="OTHER">Other</option></Select></Field>
         {technician === 'OTHER' && <Field title="Technician name"><TextInput required value={otherTechnician} onChange={e => setOtherTechnician(e.target.value)} placeholder="Type the name once. It stays in the list." /></Field>}
@@ -133,8 +146,8 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { ca
       {loading ? <p className="p-5 text-sm text-muted-foreground">Loading…</p> : !open.length ? <p className="p-5 text-sm text-muted-foreground">Nothing open right now.</p> : <ul className="divide-y">
         {open.map(h => { const step = nextStep(h); const delayed = isDelayed(h); const unit = catalogue.products.find(x => x.name === h.productName)?.purchaseUom || ''; return <li key={h.handoverId} className="space-y-3 p-5">
           <div className="flex flex-wrap items-start justify-between gap-2">
-            <div><p className="text-sm font-semibold">{h.productName} · {h.qtyGiven} {unit} · {h.technician}</p><p className="text-xs text-muted-foreground">{h.clientName}{h.service ? ` · ${h.service}` : ''} · {h.handoverId}</p></div>
-            <div className="flex flex-wrap items-center gap-2"><Badge text={h.finalStatus || 'Open'} tone={step === 'blocked' ? 'blocked' : 'open'} />{delayed && <Badge text="Delayed (bill tally > 1hr)" tone="blocked" />}</div>
+            <div><p className="text-sm font-semibold">{h.productName} · {h.qtyGiven} {unit} · {h.technician}</p><p className="text-xs text-muted-foreground">{h.clientName}{h.service ? ` · ${h.service}` : ''} · {h.handoverId}</p>{h.type === 'Sell' && <p className="text-xs text-muted-foreground">Ref {h.referenceNumber} · {h.length} · {h.size} · {h.brandNew === 'Yes' ? 'Brand new' : 'Used/returned'}</p>}</div>
+            <div className="flex flex-wrap items-center gap-2">{h.type === 'Sell' && <Badge text="Sell" tone="open" />}<Badge text={h.finalStatus || 'Open'} tone={step === 'blocked' ? 'blocked' : 'open'} />{delayed && <Badge text="Delayed (bill tally > 1hr)" tone="blocked" />}</div>
           </div>
 
           {step === 'applied' && <div className="flex gap-2"><Button size="sm" disabled={busy} onClick={() => void submitApplied(h.handoverId, 'Yes')}>Applied to client</Button><Button size="sm" variant="outline" disabled={busy} onClick={() => void submitApplied(h.handoverId, 'No')}>Not applied</Button></div>}
