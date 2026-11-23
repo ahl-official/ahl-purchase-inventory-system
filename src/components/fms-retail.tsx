@@ -59,11 +59,9 @@ function Badge({ text, tone }: { text: string; tone: 'open' | 'closed' | 'blocke
 
 export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCatalogueChange }: { catalogue: Catalogue; stock: { productId: string; locationBalances?: Record<string, number> }[]; locationId: string; busy: boolean; onSubmit: (action: 'fms.create' | 'fms.applied' | 'fms.billTally' | 'fms.investigate' | 'fms.return', values: object) => Promise<boolean>; onCatalogueChange?: () => void }) {
   const [rows, setRows] = useState<FmsHandover[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState('');
-  const [handoverType, setHandoverType] = useState<'Retail' | 'Sell'>('Retail');
   const [productId, setProductId] = useState(''), [qtyGiven, setQtyGiven] = useState(''), [technician, setTechnician] = useState(''), [otherTechnician, setOtherTechnician] = useState('');
   const [clientName, setClientName] = useState(''), [service, setService] = useState(''), [category, setCategory] = useState('');
   const [investmentLevel, setInvestmentLevel] = useState(''), [date, setDate] = useState(todayISO());
-  const [brandNew, setBrandNew] = useState(''), [referenceNumber, setReferenceNumber] = useState(''), [length, setLength] = useState(''), [size, setSize] = useState('');
   const [billForms, setBillForms] = useState<Record<string, { qty: string; billNo: string; photo: CapturedPhoto | null }>>({});
   const [investigateForms, setInvestigateForms] = useState<Record<string, { status: string; notes: string }>>({});
   const [returnForms, setReturnForms] = useState<Record<string, string>>({});
@@ -78,6 +76,10 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
 
   const technicians = Array.from(new Set(catalogue.people.filter(p => p.role === 'Technician').map(p => p.name)));
   const p = catalogue.products.find(x => x.id === productId);
+  // Selling a hair system/wig vs. a retail consumable follows straight from the product
+  // picked -- its Brand New / Reference Number / Length / Size were set once, on the product
+  // itself, when it was added (see new-product-form.tsx / ProductPicker's inline add form).
+  const isSell = p?.productType === 'Sell';
   // A client buys whole bottles/packs, not ml/gm -- show and collect qty in the product's
   // purchase unit, converting down to the stock unit on hand to check real availability.
   const available = p ? (stock.find(s => s.productId === p.id)?.locationBalances?.[locationId] ?? 0) / (p.conversion || 1) : 0;
@@ -94,11 +96,8 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
       if (!added.ok || !added.data) { setError(added.ok ? 'Could not add that technician.' : added.message); return; }
       technicianName = added.data.name;
     }
-    const ok = await onSubmit('fms.create', {
-      productId: p.id, productName: p.name, qtyGiven: Number(qtyGiven), technician: technicianName, clientName, service, category, investmentLevel, date,
-      type: handoverType, ...(handoverType === 'Sell' ? { brandNew, referenceNumber, length, size } : {}),
-    });
-    if (ok) { setProductId(''); setQtyGiven(''); setTechnician(''); setOtherTechnician(''); setClientName(''); setService(''); setCategory(''); setInvestmentLevel(''); setBrandNew(''); setReferenceNumber(''); setLength(''); setSize(''); void load(); }
+    const ok = await onSubmit('fms.create', { productId: p.id, productName: p.name, qtyGiven: Number(qtyGiven), technician: technicianName, clientName, service, category, investmentLevel, date });
+    if (ok) { setProductId(''); setQtyGiven(''); setTechnician(''); setOtherTechnician(''); setClientName(''); setService(''); setCategory(''); setInvestmentLevel(''); void load(); }
   };
   const submitApplied = async (handoverId: string, applied: 'Yes' | 'No') => { if (await onSubmit('fms.applied', { handoverId, applied })) void load(); };
   const submitBillTally = async (handoverId: string) => {
@@ -119,15 +118,9 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
     <Panel>
       <Section title="New handover" description="Hand a retail product to a technician for a client. Tracked through billing, investigation and return in the FMS tracker." />
       <form onSubmit={submitCreate} className="p-5 sm:p-6"><fieldset disabled={busy} className="grid min-w-0 gap-5 sm:grid-cols-2 disabled:opacity-60">
-        <Field title="Type" wide><Select value={handoverType} onChange={e => setHandoverType(e.target.value as 'Retail' | 'Sell')}><option value="Retail">Retail</option><option value="Sell">Sell</option></Select></Field>
         <Field title="Product" wide><ProductPicker products={catalogue.products} vendors={catalogue.vendors} vendorId="" value={productId} required unitOf={x => x.purchaseUom} categories={catalogue.categories} onCreated={onCatalogueChange} onChange={id => { setProductId(id); const prod = catalogue.products.find(x => x.id === id); if (!category) setCategory(guessFmsCategory(prod?.productType)); }} /></Field>
         {p && (available > 0 ? <p className="rounded-xl bg-brand-subtle p-3 text-sm text-brand sm:col-span-2">Available: <strong>{Number(available.toFixed(2))} {p.purchaseUom}</strong></p> : <p className="rounded-xl bg-danger-subtle p-3 text-sm text-danger sm:col-span-2">Nothing in stock here yet for this product.</p>)}
-        {handoverType === 'Sell' && p && <>
-          <Field title="Brand New"><Select required value={brandNew} onChange={e => setBrandNew(e.target.value)}><option value="">Select</option><option value="Yes">Yes</option><option value="No">No</option></Select></Field>
-          <Field title="Reference number"><TextInput required value={referenceNumber} onChange={e => setReferenceNumber(e.target.value)} /></Field>
-          <Field title="Length"><TextInput required value={length} onChange={e => setLength(e.target.value)} /></Field>
-          <Field title="Size"><TextInput required value={size} onChange={e => setSize(e.target.value)} /></Field>
-        </>}
+        {isSell && p && <p className="rounded-xl bg-muted p-3 text-sm sm:col-span-2">Ref <strong>{p.referenceNumber || '—'}</strong> · {p.length || '—'} · {p.size || '—'} · {p.brandNew === 'Yes' ? 'Brand new' : 'Used/returned'}</p>}
         <Field title={`Qty given${p?.purchaseUom ? ` (${p.purchaseUom})` : ''}`}><TextInput required disabled={!!p && available <= 0} type="number" min="0.001" max={available || undefined} step="any" value={qtyGiven} onChange={e => setQtyGiven(e.target.value)} /></Field>
         <Field title="Technician"><Select required value={technician} onChange={e => setTechnician(e.target.value)}><option value="">Select technician</option>{technicians.map(t => <option key={t} value={t}>{t}</option>)}<option value="OTHER">Other</option></Select></Field>
         {technician === 'OTHER' && <Field title="Technician name"><TextInput required value={otherTechnician} onChange={e => setOtherTechnician(e.target.value)} placeholder="Type the name once. It stays in the list." /></Field>}

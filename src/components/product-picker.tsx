@@ -7,7 +7,7 @@ import { postAction } from '@/lib/api-client';
 import { PURCHASE_UNITS, STOCK_UNITS } from './new-product-form';
 import { cn } from '@/lib/utils';
 
-const TYPES = ['Consumable', 'Retail', 'Both'] as const;
+const TYPES = ['Consumable', 'Retail', 'Both', 'Sell'] as const;
 
 /** One box: click or type, the list narrows as you type. Without typing it shows the vendor's products first. With balanceOf, each row also shows what's on hand here and zero-stock products sink to the bottom.
     When categories + onCreated are given, a product that genuinely isn't in the list yet can be
@@ -17,10 +17,12 @@ export function ProductPicker({ products, vendors, vendorId, value, onChange, di
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState(''), [categoryId, setCategoryId] = useState(''), [productType, setProductType] = useState<string>('Consumable');
   const [purchaseUom, setPurchaseUom] = useState('TUBE'), [issueUom, setIssueUom] = useState('TUBE'), [conv, setConv] = useState('');
+  const [brandNew, setBrandNew] = useState(''), [referenceNumber, setReferenceNumber] = useState(''), [length, setLength] = useState(''), [size, setSize] = useState('');
   const [busy, setBusy] = useState(false), [error, setError] = useState('');
   const chosen = products.find(p => p.id === value), groups = groupProducts(products, vendors, vendorId, q, balanceOf);
   const allowCreate = !!categories && !!onCreated;
   const same = purchaseUom === issueUom;
+  const isSell = productType === 'Sell';
 
   const startCreate = () => { setCreating(true); setName(q.trim()); setError(''); };
   const cancelCreate = () => { setCreating(false); setError(''); };
@@ -28,16 +30,19 @@ export function ProductPicker({ products, vendors, vendorId, value, onChange, di
     if (name.trim().length < 3) { setError('Enter the product name (3+ characters).'); return; }
     if (!categoryId) { setError('Choose a category.'); return; }
     if (!same && (!conv || Number(conv) <= 0)) { setError('Enter how much stock one purchase unit contains.'); return; }
+    if (isSell && (brandNew !== 'Yes' && brandNew !== 'No')) { setError('Choose whether this unit is brand new.'); return; }
+    if (isSell && (!referenceNumber.trim() || !length.trim() || !size.trim())) { setError('Enter reference number, length and size.'); return; }
     setBusy(true); setError('');
     const r = await postAction<{ productId: string; name: string }>('product.create', {
       name: name.trim(), productType, purchaseUom, issueUom, convFactor: same ? 1 : Number(conv),
       categoryId, cost: '', gstPercent: 0, vendorId: vendorId && vendorId !== 'OTHER' ? vendorId : '', reorderLevel: 0,
+      ...(isSell ? { brandNew, referenceNumber, length, size } : {}),
     });
     setBusy(false);
     if (!r.ok || !r.data) { setError(r.ok ? 'Could not add that product.' : r.message); return; }
     onChange(r.data.productId);
     onCreated?.();
-    setCreating(false); setOpen(false); setName(''); setCategoryId(''); setConv('');
+    setCreating(false); setOpen(false); setName(''); setCategoryId(''); setConv(''); setBrandNew(''); setReferenceNumber(''); setLength(''); setSize('');
     (document.activeElement as HTMLElement | null)?.blur();
   };
 
@@ -54,6 +59,12 @@ export function ProductPicker({ products, vendors, vendorId, value, onChange, di
         <label className="grid gap-1 text-xs">Type<Select value={productType} onChange={e => setProductType(e.target.value)}>{TYPES.map(t => <option key={t} value={t}>{t}</option>)}</Select></label>
         <label className="grid gap-1 text-xs">Bought as<Select value={purchaseUom} onChange={e => setPurchaseUom(e.target.value)}>{PURCHASE_UNITS.map(u => <option key={u}>{u}</option>)}</Select></label>
       </div>
+      {isSell && <div className="grid grid-cols-2 gap-2">
+        <label className="grid gap-1 text-xs">Brand New<Select value={brandNew} onChange={e => setBrandNew(e.target.value)}><option value="">Select</option><option value="Yes">Yes</option><option value="No">No</option></Select></label>
+        <label className="grid gap-1 text-xs">Reference number<TextInput value={referenceNumber} onChange={e => setReferenceNumber(e.target.value)} /></label>
+        <label className="grid gap-1 text-xs">Length<TextInput value={length} onChange={e => setLength(e.target.value)} /></label>
+        <label className="grid gap-1 text-xs">Size<TextInput value={size} onChange={e => setSize(e.target.value)} /></label>
+      </div>}
       <label className="grid gap-1 text-xs">Stock counted in<Select value={issueUom} onChange={e => setIssueUom(e.target.value)}>{STOCK_UNITS.map(u => <option key={u}>{u}</option>)}</Select></label>
       {!same && <label className="grid gap-1 text-xs">Quantity in one {purchaseUom} ({issueUom})<TextInput type="number" min="0.001" step="any" value={conv} onChange={e => setConv(e.target.value)} placeholder="e.g. 60" /></label>}
       <div className="flex gap-2"><Button type="button" className="min-h-9 flex-1" disabled={busy} onClick={submitCreate}>{busy ? 'Adding…' : 'Add & select'}</Button><Button type="button" variant="outline" className="min-h-9" onClick={cancelCreate}>Back</Button></div>

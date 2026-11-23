@@ -22,7 +22,7 @@
  * SERVER ONLY. GOOGLE_SERVICE_ACCOUNT_KEY must never reach the client.
  */
 import { createSign, randomUUID } from "node:crypto";
-import { loadContext, getUser, appRole, isTruthy, serialToIso, type Ctx } from "./sheets-direct";
+import { loadContext, getUser, getProduct, appRole, isTruthy, serialToIso, type Ctx } from "./sheets-direct";
 import { saveBillPhoto, type BillPhotoInput } from "./drive-write";
 import { recordFmsRetailDeduction } from "./sheets-write";
 
@@ -196,25 +196,20 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
   const technician = String(data.technician || "").trim();
   const clientName = String(data.clientName || "").trim();
   const qtyGiven = Number(data.qtyGiven);
-  const type = String(data.type || "Retail").trim();
-  if (type !== "Retail" && type !== "Sell") throw new Error("VALIDATION: Type must be Retail or Sell.");
   if (!productId || productName.length < 2) throw new Error("VALIDATION: Select a product.");
   if (!technician) throw new Error("VALIDATION: Select a technician.");
   if (!clientName) throw new Error("VALIDATION: Record who this was handed over for.");
   if (!isFinite(qtyGiven) || qtyGiven <= 0) throw new Error("VALIDATION: Quantity must be greater than zero.");
 
-  // Selling a hair system/wig carries unit-identifying details a plain retail consumable
-  // doesn't -- required only for Sell so Retail's form stays exactly as it was.
-  const brandNew = String(data.brandNew || "").trim();
-  const referenceNumber = String(data.referenceNumber || "").trim();
-  const length = String(data.length || "").trim();
-  const size = String(data.size || "").trim();
-  if (type === "Sell") {
-    if (brandNew !== "Yes" && brandNew !== "No") throw new Error("VALIDATION: Choose whether this unit is brand new.");
-    if (!referenceNumber) throw new Error("VALIDATION: Enter the reference number.");
-    if (!length) throw new Error("VALIDATION: Enter the length.");
-    if (!size) throw new Error("VALIDATION: Enter the size.");
-  }
+  // A hair system/wig's Brand New / Reference Number / Length / Size live on the product
+  // itself (set once, at product.create) -- not re-entered per sale. The handover's "Type"
+  // follows straight from that product, never from client-submitted data.
+  const product = getProduct(ctx, productId);
+  const type = product?.ProductType === "Sell" ? "Sell" : "Retail";
+  const brandNew = String(product?.["Brand New"] || "").trim();
+  const referenceNumber = String(product?.["Reference Number"] || "").trim();
+  const length = String(product?.["Length"] || "").trim();
+  const size = String(product?.["Size"] || "").trim();
 
   const rowNumber = findEmptyRow(rows);
   const handoverId = `FMS-${randomUUID().slice(0, 8).toUpperCase()}`;

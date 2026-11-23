@@ -309,7 +309,19 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
   const uom = (v: unknown, label: string) => { const u = String(v || "").trim().toUpperCase(); if (!/^[A-Z]{1,10}$/.test(u)) throw new Error(`VALIDATION: Choose the ${label}.`); return u; };
   if (name.length < 3 || name.length > 120) throw new Error("VALIDATION: Enter the product name (3-120 characters).");
   const productType = String(data.productType || "");
-  if (!["Consumable", "Retail", "Both"].includes(productType)) throw new Error("VALIDATION: Choose Consumable, Retail or Both.");
+  if (!["Consumable", "Retail", "Both", "Sell"].includes(productType)) throw new Error("VALIDATION: Choose Consumable, Retail, Both or Sell.");
+  // Sell is for a unique hair system/wig, not a repeatable bulk SKU -- it carries its own
+  // identifying details, set once here rather than re-entered on every FMS handover.
+  const brandNew = String(data.brandNew || "").trim();
+  const referenceNumber = String(data.referenceNumber || "").trim();
+  const length = String(data.length || "").trim();
+  const size = String(data.size || "").trim();
+  if (productType === "Sell") {
+    if (brandNew !== "Yes" && brandNew !== "No") throw new Error("VALIDATION: Choose whether this unit is brand new.");
+    if (!referenceNumber) throw new Error("VALIDATION: Enter the reference number.");
+    if (!length) throw new Error("VALIDATION: Enter the length.");
+    if (!size) throw new Error("VALIDATION: Enter the size.");
+  }
   const purchaseUom = uom(data.purchaseUom, "purchase unit");
   const issueUom = uom(data.issueUom, "stock unit");
   const conv = Number(data.convFactor);
@@ -334,6 +346,7 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
     Cost: cost, GSTPercent: gst / 100, VendorID: data.vendorId || "", ReorderLevel: reorder, Active: true,
     Notes: [String(data.brand || "").trim() ? `Brand: ${String(data.brand).trim()}` : "", String(data.notes || "").trim().slice(0, 300)].filter(Boolean).join(" | "),
     ProductType: productType,
+    ...(productType === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
   });
   // Unit Price (Rs) is a formula column, not written by appendRow -- set it on just this new
   // row so the product doesn't sit with a blank price until the next full view refresh.
