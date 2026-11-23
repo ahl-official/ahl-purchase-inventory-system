@@ -57,7 +57,7 @@ function Badge({ text, tone }: { text: string; tone: 'open' | 'closed' | 'blocke
     tone === 'closed' ? 'bg-teal-50 text-teal-800' : tone === 'blocked' ? 'bg-red-50 text-red-700' : 'bg-amber-50 text-amber-800')}>{text}</span>;
 }
 
-export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { catalogue: Catalogue; stock: { productId: string; locationBalances?: Record<string, number> }[]; locationId: string; busy: boolean; onSubmit: (action: 'fms.create' | 'fms.applied' | 'fms.billTally' | 'fms.investigate' | 'fms.return', values: object) => Promise<boolean> }) {
+export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCatalogueChange }: { catalogue: Catalogue; stock: { productId: string; locationBalances?: Record<string, number> }[]; locationId: string; busy: boolean; onSubmit: (action: 'fms.create' | 'fms.applied' | 'fms.billTally' | 'fms.investigate' | 'fms.return', values: object) => Promise<boolean>; onCatalogueChange?: () => void }) {
   const [rows, setRows] = useState<FmsHandover[] | null>(null), [loading, setLoading] = useState(true), [error, setError] = useState('');
   const [handoverType, setHandoverType] = useState<'Retail' | 'Sell'>('Retail');
   const [productId, setProductId] = useState(''), [qtyGiven, setQtyGiven] = useState(''), [technician, setTechnician] = useState(''), [otherTechnician, setOtherTechnician] = useState('');
@@ -120,7 +120,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit }: { ca
       <Section title="New handover" description="Hand a retail product to a technician for a client. Tracked through billing, investigation and return in the FMS tracker." />
       <form onSubmit={submitCreate} className="p-5 sm:p-6"><fieldset disabled={busy} className="grid min-w-0 gap-5 sm:grid-cols-2 disabled:opacity-60">
         <Field title="Type" wide><Select value={handoverType} onChange={e => setHandoverType(e.target.value as 'Retail' | 'Sell')}><option value="Retail">Retail</option><option value="Sell">Sell</option></Select></Field>
-        <Field title="Product" wide><ProductPicker products={catalogue.products} vendors={catalogue.vendors} vendorId="" value={productId} required unitOf={x => x.purchaseUom} onChange={id => { setProductId(id); const prod = catalogue.products.find(x => x.id === id); if (!category) setCategory(guessFmsCategory(prod?.productType)); }} /></Field>
+        <Field title="Product" wide><ProductPicker products={catalogue.products} vendors={catalogue.vendors} vendorId="" value={productId} required unitOf={x => x.purchaseUom} categories={catalogue.categories} onCreated={onCatalogueChange} onChange={id => { setProductId(id); const prod = catalogue.products.find(x => x.id === id); if (!category) setCategory(guessFmsCategory(prod?.productType)); }} /></Field>
         {p && (available > 0 ? <p className="rounded-xl bg-brand-subtle p-3 text-sm text-brand sm:col-span-2">Available: <strong>{Number(available.toFixed(2))} {p.purchaseUom}</strong></p> : <p className="rounded-xl bg-danger-subtle p-3 text-sm text-danger sm:col-span-2">Nothing in stock here yet for this product.</p>)}
         {handoverType === 'Sell' && p && <>
           <Field title="Brand New"><Select required value={brandNew} onChange={e => setBrandNew(e.target.value)}><option value="">Select</option><option value="Yes">Yes</option><option value="No">No</option></Select></Field>
