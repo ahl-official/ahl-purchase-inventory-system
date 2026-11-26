@@ -22,7 +22,7 @@
  * SERVER ONLY. GOOGLE_SERVICE_ACCOUNT_KEY must never reach the client.
  */
 import { createSign, randomUUID } from "node:crypto";
-import { loadContext, getUser, getProduct, appRole, isTruthy, serialToIso, type Ctx } from "./sheets-direct";
+import { loadContext, getUser, getProduct, appRole, isTruthy, serialToIso, actorLocation, computeBalanceFromRows, computePendingHandoverOutFromRows, type Ctx } from "./sheets-direct";
 import { saveBillPhoto, type BillPhotoInput } from "./drive-write";
 import { recordFmsRetailDeduction } from "./sheets-write";
 
@@ -133,12 +133,25 @@ function colFor(headers: string[], name: string): string {
  * a genuine gap (rare), but otherwise the next free row is simply right after the last one
  * returned, not "nowhere" just because the array is short.
  */
-function findEmptyRow(rows: FmsRow[]): number {
-  const gap = rows.find((r) => !String(r.data["Handover ID"] || "").trim());
-  if (gap) return gap.rowNumber;
-  const next = FMS_DATA_START_ROW + rows.length;
-  if (next > FMS_DATA_END_ROW) throw new Error("FMS_FULL: No free row left in the FMS tracker. Ask an admin to extend it.");
-  return next;
+function findEmptyRows(rows: FmsRow[], count: number): number[] {
+  const occupiedRowNumbers = new Set(
+    rows
+      .filter((r) => String(r.data["Handover ID"] || "").trim().length > 0)
+      .map((r) => r.rowNumber)
+  );
+  const result: number[] = [];
+  let candidate = FMS_DATA_START_ROW;
+  while (result.length < count) {
+    if (candidate > FMS_DATA_END_ROW) {
+      throw new Error("FMS_FULL: No free row left in the FMS tracker. Ask an admin to extend it.");
+    }
+    if (!occupiedRowNumbers.has(candidate)) {
+      result.push(candidate);
+      occupiedRowNumbers.add(candidate);
+    }
+    candidate++;
+  }
+  return result;
 }
 
 function findRowByHandoverId(rows: FmsRow[], handoverId: string): FmsRow {
@@ -148,11 +161,20 @@ function findRowByHandoverId(rows: FmsRow[], handoverId: string): FmsRow {
   return row;
 }
 
-/** Targeted per-cell writes only -- never a full-row overwrite, so the sheet's own formula cells are never touched. */
-async function writeCells(token: string, headers: string[], rowNumber: number, values: Record<string, unknown>): Promise<void> {
-  const data = Object.entries(values).map(([column, value]) => ({ range: `${FMS_TAB}!${colFor(headers, column)}${rowNumber}`, values: [[value]] }));
+/** Targeted per-cell writes across one or more rows -- never a full-row overwrite, so the sheet's own formula cells are never touched. */
+async function writeBatchCells(token: string, headers: string[], writes: Array<{ rowNumber: number; values: Record<string, unknown> }>): Promise<void> {
+  const data = writes.flatMap(({ rowNumber, values }) =>
+    Object.entries(values).map(([column, value]) => ({
+      range: `${FMS_TAB}!${colFor(headers, column)}${rowNumber}`,
+      values: [[value]],
+    }))
+  );
   if (!data.length) return;
   await fmsFetch(token, "/values:batchUpdate", { method: "POST", body: JSON.stringify({ valueInputOption: "RAW", data }) });
+}
+
+async function writeCells(token: string, headers: string[], rowNumber: number, values: Record<string, unknown>): Promise<void> {
+  return writeBatchCells(token, headers, [{ rowNumber, values }]);
 }
 
 // ---------------------------------------------------------------- shape returned to the UI
@@ -171,6 +193,24 @@ export interface FmsHandover {
 function mapRow(row: FmsRow): FmsHandover {
   const d = row.data;
   const num = (v: FmsCell) => (v === "" || v == null ? null : Number(v));
+  let finalStatus = String(d["FINAL STATUS"] || "");
+  if (!finalStatus) {
+    const check = String(d["Handover Check"] || "");
+    const applied = String(d["Applied to Client?"] || "");
+    const billNo = String(d["Bill No. / Proof Link"] || "");
+    if (!check || check !== "Handover OK") {
+      finalStatus = "Blocked - Incomplete Details";
+    } else if (!applied) {
+      finalStatus = "Open - Awaiting Applied Confirmation";
+    } else if (applied === "No") {
+      finalStatus = "Open - Investigation Pending";
+    } else if (!billNo) {
+      finalStatus = "Open - Bill Tally Pending";
+    } else {
+      finalStatus = "Closed - Billed (Out of Company Inventory)";
+    }
+  }
+
   return {
     handoverId: String(d["Handover ID"] || ""), date: serialToIso(d["Date"]), category: String(d["Category"] || ""),
     investmentLevel: String(d["Investment Level"] || ""), productName: String(d["Product Name"] || ""),
@@ -182,7 +222,7 @@ function mapRow(row: FmsRow): FmsHandover {
     billTallyTimestamp: serialToIso(d["Bill Tally Timestamp"]), investigationNeeded: String(d["Investigation Needed?"] || ""),
     investigationStatus: String(d["Investigation Status"] || ""), investigationNotes: String(d["Investigation Notes (who took it / where)"] || ""),
     qtyReturned: num(d["Qty Returned to Inventory"]), investigationReturnTimestamp: serialToIso(d["Investigation/Return Timestamp"]),
-    qtyOutstanding: num(d["Qty Outstanding"]), finalStatus: String(d["FINAL STATUS"] || ""), closedTimestamp: serialToIso(d["Closed Timestamp"]),
+    qtyOutstanding: num(d["Qty Outstanding"]), finalStatus, closedTimestamp: serialToIso(d["Closed Timestamp"]),
     type: String(d["Type"] || "Retail"), brandNew: String(d["Brand New"] || ""), referenceNumber: String(d["Reference Number"] || ""),
     length: String(d["Length"] || ""), size: String(d["Size"] || ""),
   };
@@ -190,68 +230,178 @@ function mapRow(row: FmsRow): FmsHandover {
 
 // ---------------------------------------------------------------- handlers
 
+interface FmsLineInput {
+  productId: string;
+  productName: string;
+  qtyGiven: number;
+}
+
 async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[], actor: string, ctx: Ctx, data: Record<string, unknown>) {
-  const productId = String(data.productId || "").trim();
-  const productName = String(data.productName || "").trim();
   const technician = String(data.technician || "").trim();
   const clientName = String(data.clientName || "").trim();
-  const qtyGiven = Number(data.qtyGiven);
-  if (!productId || productName.length < 2) throw new Error("VALIDATION: Select a product.");
   if (!technician) throw new Error("VALIDATION: Select a technician.");
   if (!clientName) throw new Error("VALIDATION: Record who this was handed over for.");
-  if (!isFinite(qtyGiven) || qtyGiven <= 0) throw new Error("VALIDATION: Quantity must be greater than zero.");
 
-  // A hair system/wig's Brand New / Reference Number / Length / Size live on the product
-  // itself (set once, at product.create) -- not re-entered per sale. The handover's "Type"
-  // follows straight from that product, never from client-submitted data.
-  const product = getProduct(ctx, productId);
-  const type = product?.ProductType === "Sell" ? "Sell" : "Retail";
-  const brandNew = String(product?.["Brand New"] || "").trim();
-  const referenceNumber = String(product?.["Reference Number"] || "").trim();
-  const length = String(product?.["Length"] || "").trim();
-  const size = String(product?.["Size"] || "").trim();
+  const rawLines = Array.isArray(data.lines) && data.lines.length > 0
+    ? (data.lines as FmsLineInput[])
+    : [{
+        productId: String(data.productId || "").trim(),
+        productName: String(data.productName || "").trim(),
+        qtyGiven: Number(data.qtyGiven),
+      }];
 
-  const rowNumber = findEmptyRow(rows);
-  const handoverId = `FMS-${randomUUID().slice(0, 8).toUpperCase()}`;
+  if (!rawLines.length) throw new Error("VALIDATION: Add at least one product.");
 
-  // Write the FMS row FIRST, with "Handover Check" still blank (so the row is visible but
-  // not yet "complete" -- its Handover Timestamp formula only fires once Handover Check =
-  // "Handover OK"). Deducting stock SECOND, and only marking Handover OK after that succeeds,
-  // means a failure partway through always leaves a visible, traceable row instead of a
-  // silent stock deduction with no record anywhere -- the opposite order once let a deduction
-  // succeed while the row write failed after it, losing 50ML of real stock with no trace.
-  await writeCells(token, headers, rowNumber, {
-    "Handover ID": handoverId, Date: dateToSerial(resolveTxnDate(data)), Category: String(data.category || "").trim(),
-    "Investment Level": String(data.investmentLevel || "").trim(), "Product Name": productName, "Qty Given": qtyGiven,
-    Technician: technician, "Client Name": clientName, Service: String(data.service || "").trim(), Type: type,
-    ...(type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
-  });
+  for (const l of rawLines) {
+    if (!l.productId || String(l.productName || "").trim().length < 2) throw new Error("VALIDATION: Select a valid product.");
+    if (!isFinite(Number(l.qtyGiven)) || Number(l.qtyGiven) <= 0) throw new Error("VALIDATION: Quantity must be greater than zero for all products.");
+  }
 
-  const deduction = await recordFmsRetailDeduction(actor, ctx, { productId, qty: qtyGiven, notes: `FMS handover for ${clientName}`, handoverId, date: data.date as string | undefined });
+  const locationId = actorLocation(ctx, actor);
 
-  await writeCells(token, headers, rowNumber, { "Handover Check": "Handover OK" });
-  return { handoverId, rowNumber, newBalance: deduction.newBalance, uom: deduction.uom, locationId: deduction.locationId };
+  // Validate product catalogue existence and pre-check aggregated stock BEFORE any ledger or sheet writes
+  const requiredBaseByProduct: Record<string, { name: string; uom: string; conv: number; qtyPurchase: number; qtyBase: number }> = {};
+  for (const line of rawLines) {
+    const pId = String(line.productId).trim();
+    const product = getProduct(ctx, pId);
+    if (!product) throw new Error(`UNKNOWN_PRODUCT: Product ${pId} is not in PRODUCTS catalogue.`);
+    const conv = Number(product.ConvFactor) || 1;
+    const qtyPurchase = Number(line.qtyGiven);
+    const qtyBase = qtyPurchase * conv;
+    if (!requiredBaseByProduct[pId]) {
+      requiredBaseByProduct[pId] = {
+        name: String(product.Name || line.productName),
+        uom: String(product.PurchaseUOM || product.IssueUOM || "PCS"),
+        conv,
+        qtyPurchase: 0,
+        qtyBase: 0,
+      };
+    }
+    requiredBaseByProduct[pId].qtyPurchase += qtyPurchase;
+    requiredBaseByProduct[pId].qtyBase += qtyBase;
+  }
+
+  for (const [pId, req] of Object.entries(requiredBaseByProduct)) {
+    const bal = computeBalanceFromRows(ctx.ledger, pId, locationId) - computePendingHandoverOutFromRows(ctx.ledger, pId, locationId);
+    if (req.qtyBase > bal) {
+      const availPurchase = bal / req.conv;
+      throw new Error(`INSUFFICIENT_STOCK: Only ${availPurchase} ${req.uom} of "${req.name}" on hand at ${locationId}, tried to give ${req.qtyPurchase} ${req.uom}.`);
+    }
+  }
+
+  // Allocate distinct empty rows for each line
+  const allocatedRows = findEmptyRows(rows, rawLines.length);
+  const created: { handoverId: string; rowNumber: number; newBalance: number }[] = [];
+  const fmsWrites: Array<{ rowNumber: number; values: Record<string, unknown> }> = [];
+  const serialDate = dateToSerial(resolveTxnDate(data));
+  const category = String(data.category || "").trim();
+  const service = String(data.service || "").trim();
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const line = rawLines[i];
+    const rowNumber = allocatedRows[i];
+    const productId = String(line.productId).trim();
+    const productName = String(line.productName).trim();
+    const qtyGiven = Number(line.qtyGiven);
+
+    const product = getProduct(ctx, productId)!;
+    const type = product.ProductType === "Sell" ? "Sell" : "Retail";
+    const brandNew = String(product["Brand New"] || "").trim();
+    const referenceNumber = String(product["Reference Number"] || "").trim();
+    const length = String(product["Length"] || "").trim();
+    const size = String(product["Size"] || "").trim();
+    const handoverId = `FMS-${randomUUID().slice(0, 8).toUpperCase()}`;
+
+    const deduction = await recordFmsRetailDeduction(actor, ctx, {
+      productId,
+      qty: qtyGiven,
+      notes: `FMS handover for ${clientName}`,
+      handoverId,
+      date: data.date as string | undefined,
+    });
+
+    fmsWrites.push({
+      rowNumber,
+      values: {
+        "Handover ID": handoverId, Date: serialDate, Category: category,
+        "Investment Level": "", "Product Name": productName, "Qty Given": qtyGiven,
+        Technician: technician, "Client Name": clientName, Service: service, Type: type,
+        ...(type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
+        "Handover Check": "Handover OK",
+      },
+    });
+
+    created.push({ handoverId, rowNumber, newBalance: deduction.newBalance });
+  }
+
+  // Write all FMS tracker rows in a single atomic batchUpdate call
+  await writeBatchCells(token, headers, fmsWrites);
+
+  return { success: true, count: created.length, created, handoverId: created[0]?.handoverId };
 }
 
 async function handleFmsApplied(token: string, headers: string[], rows: FmsRow[], data: Record<string, unknown>) {
   const applied = String(data.applied || "");
   if (!["Yes", "No"].includes(applied)) throw new Error("VALIDATION: Choose Yes or No.");
-  const row = findRowByHandoverId(rows, String(data.handoverId || ""));
-  await writeCells(token, headers, row.rowNumber, { "Applied to Client?": applied });
-  return { handoverId: row.data["Handover ID"] };
+
+  const rawIds = Array.isArray(data.handoverIds) && data.handoverIds.length > 0
+    ? (data.handoverIds as string[])
+    : [String(data.handoverId || "")];
+  const handoverIds = rawIds.map((id) => String(id || "").trim()).filter(Boolean);
+  if (!handoverIds.length) throw new Error("VALIDATION: Select at least one handover.");
+
+  const writes = handoverIds.map((id) => ({
+    rowNumber: findRowByHandoverId(rows, id).rowNumber,
+    values: { "Applied to Client?": applied },
+  }));
+  await writeBatchCells(token, headers, writes);
+  return { success: true, count: handoverIds.length, handoverId: handoverIds[0] };
 }
 
 async function handleFmsBillTally(token: string, headers: string[], rows: FmsRow[], actor: string, data: Record<string, unknown>) {
-  const row = findRowByHandoverId(rows, String(data.handoverId || ""));
-  const qtyOnBill = Number(data.qtyOnBill);
-  if (!isFinite(qtyOnBill) || qtyOnBill < 0) throw new Error("VALIDATION: Enter the quantity actually billed.");
+  interface TallyItem {
+    handoverId: string;
+    qtyOnBill: number;
+  }
+
+  const items: TallyItem[] = Array.isArray(data.items) && data.items.length > 0
+    ? (data.items as TallyItem[])
+    : [{
+        handoverId: String(data.handoverId || ""),
+        qtyOnBill: Number(data.qtyOnBill),
+      }];
+
+  if (!items.length) throw new Error("VALIDATION: No items specified for bill tally.");
+
   const photo = data.photo as BillPhotoInput | undefined;
   if (!photo?.base64) throw new Error("VALIDATION: Attach a photo of the bill proof.");
-  const saved = await saveBillPhoto(photo, { kind: "FMS_PROOF", txnId: String(row.data["Handover ID"]), actor }, false);
-  await writeCells(token, headers, row.rowNumber, {
-    "Qty on Bill": qtyOnBill, "Bill No. / Proof Link": String(data.billNo || "").trim(), "Bill Proof Photo": saved.url,
+
+  // Validate all items and resolve all rows BEFORE uploading to Drive
+  const resolved = items.map((item) => {
+    const qtyOnBill = Number(item.qtyOnBill);
+    if (!isFinite(qtyOnBill) || qtyOnBill < 0) throw new Error("VALIDATION: Enter the quantity actually billed.");
+    const row = findRowByHandoverId(rows, String(item.handoverId || ""));
+    return { rowNumber: row.rowNumber, handoverId: String(row.data["Handover ID"]), qtyOnBill };
   });
-  return { handoverId: row.data["Handover ID"], photoUrl: saved.url };
+
+  // Save the bill proof photo once to Google Drive
+  const saved = await saveBillPhoto(photo, { kind: "FMS_PROOF", txnId: resolved[0].handoverId, actor }, false);
+  const billNo = String(data.billNo || "").trim();
+
+  await writeBatchCells(
+    token,
+    headers,
+    resolved.map((r) => ({
+      rowNumber: r.rowNumber,
+      values: {
+        "Qty on Bill": r.qtyOnBill,
+        "Bill No. / Proof Link": billNo,
+        "Bill Proof Photo": saved.url,
+      },
+    }))
+  );
+
+  return { success: true, count: resolved.length, photoUrl: saved.url, handoverId: resolved[0].handoverId };
 }
 
 async function handleFmsInvestigate(token: string, headers: string[], rows: FmsRow[], data: Record<string, unknown>) {
