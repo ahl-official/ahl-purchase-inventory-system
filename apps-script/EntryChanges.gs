@@ -8,6 +8,74 @@ function entryChangeReason(req) {
 function processOrderEdit(payload) {
   requireAppRole(payload.actor,['PurchaseCoordinator','Admin']);
   var req=payload.data || {}, reason=entryChangeReason(req);
+  if (Array.isArray(req.lines)) {
+    var addedLines=Array.isArray(req.addedLines) ? req.addedLines : [];
+    var vendor=String(req.vendorId || '');
+    if (!readAll('LISTS').some(function(v){return v.Type === 'VENDOR' && v.Code === vendor && isTruthy(v.Active);})) throw new Error('VALIDATION: Select an active vendor.');
+    var date=resolveTxnDate(req);
+    var allOrders=listPurchaseOrders();
+    var preparedEdits=req.lines.map(function(line) {
+      var order=allOrders.find(function(o){return o.orderId === line.orderId;});
+      if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: Select an active purchase order.');
+      if (!line.expected || Number(line.expected.qty) !== order.qty || line.expected.vendorId !== order.vendorId || String(line.expected.notes || '') !== String(order.notes || '') || new Date(line.expected.date).getTime() !== new Date(order.date).getTime() || (line.expected.unitPrice !== undefined && Number(line.expected.unitPrice || 0) !== Number(order.unitPrice || 0))) throw new Error('STALE_ENTRY: This order changed. Refresh before editing.');
+      var removed=Boolean(line.removed) || Number(line.qty) === 0;
+      if (removed) {
+        if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before removing '+order.productName+'.');
+        return {order:order,removed:true};
+      }
+      var product=getProduct(order.productId), qty=positiveQuantity(line.qty,product,false);
+      if (qty < order.received) throw new Error('VALIDATION: Ordered quantity for '+order.productName+' cannot be less than the quantity already received. Edit the receipt first.');
+      if (order.received > 0 && vendor !== order.vendorId) throw new Error('VALIDATION: A received order must keep its vendor. Correct its receipts first.');
+      var notes=line.notes == null ? String(order.notes || '') : String(line.notes).trim();
+      var changes={QtyOrdered:qty,VendorID:vendor,Date:date,Notes:notes};
+      if (Object.prototype.hasOwnProperty.call(line,'unitPrice')) {
+        var price=line.unitPrice === '' || line.unitPrice == null ? '' : Number(line.unitPrice);
+        if (price !== '' && (!isFinite(price) || price < 0)) throw new Error('VALIDATION: Enter a valid unit price.');
+        ensureColumn('PURCHASE_ORDERS','UnitPrice');
+        changes.UnitPrice=price;
+      }
+      return {order:order,removed:false,changes:changes};
+    });
+    var preparedAdds=addedLines.map(function(add) {
+      var productId=String(add.productId || '');
+      if (!productId) throw new Error('VALIDATION: Select a product for each added line.');
+      var product=getProduct(productId);
+      if (!product) throw new Error('UNKNOWN_PRODUCT: '+productId+' is not in PRODUCTS.');
+      var qty=positiveQuantity(add.qty,product,false);
+      var price=add.unitPrice === '' || add.unitPrice == null ? '' : Number(add.unitPrice);
+      if (price !== '' && (!isFinite(price) || price < 0)) throw new Error('VALIDATION: Enter a valid unit price.');
+      return {product:product,productId:productId,qty:qty,unitPrice:price,notes:String(add.notes || '').trim()};
+    });
+    if (!preparedEdits.some(function(e){return !e.removed;}) && !preparedAdds.length) throw new Error('VALIDATION: Keep at least one product, or use Delete purchase order.');
+    var firstOrder=preparedEdits[0] && preparedEdits[0].order;
+    var batchId=String(req.batchId || (firstOrder && firstOrder.orderId) || '');
+    var deliveryLocationId=String(req.deliveryLocationId || (firstOrder && firstOrder.deliveryLocationId) || getConfig('HeadOfficeLocationID','LOC-01'));
+    preparedEdits.forEach(function(item) {
+      if (item.removed) {
+        processOrderCancel({actor:payload.actor,data:{orderId:item.order.orderId,notes:'Deleted: '+reason}});
+      } else {
+        updateRecordFields('PURCHASE_ORDERS','OrderID',item.order.orderId,item.changes);
+        audit(payload.actor,'order.edit',item.order.orderId,{before:item.order,qty:item.changes.QtyOrdered,vendorId:vendor,date:date,reason:reason});
+      }
+    });
+    var addedIds=[];
+    if (preparedAdds.length) {
+      ensureColumn('PURCHASE_ORDERS','BatchID'); ensureColumn('PURCHASE_ORDERS','UnitPrice');
+      preparedAdds.forEach(function(add) {
+        var id=nextId('PO');
+        appendRecord('PURCHASE_ORDERS',{
+          OrderID:id,Date:date,ProductID:add.productId,VendorID:vendor,QtyOrdered:add.qty,
+          UOM:add.product.PurchaseUOM || add.product.IssueUOM,RequestID:'',Status:'ORDERED',Actor:payload.actor,
+          Notes:add.notes,DeliveryLocationID:deliveryLocationId,UnitPrice:add.unitPrice,BatchID:batchId || id,
+          ProductName:add.product.Name
+        });
+        addedIds.push(id);
+      });
+      audit(payload.actor,'order.edit',batchId || addedIds[0],{addedOrderIds:addedIds,vendorId:vendor,date:date,reason:reason});
+    }
+    return {orderIds:preparedEdits.filter(function(e){return !e.removed;}).map(function(e){return e.order.orderId;}).concat(addedIds)};
+  }
+
   var order=listPurchaseOrders().find(function(o){return o.orderId === req.orderId;});
   if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: Select an active purchase order.');
   if (!req.expected || Number(req.expected.qty) !== order.qty || req.expected.vendorId !== order.vendorId || String(req.expected.notes || '') !== String(order.notes || '') || new Date(req.expected.date).getTime() !== new Date(order.date).getTime() || (req.expected.unitPrice !== undefined && Number(req.expected.unitPrice || 0) !== Number(order.unitPrice || 0))) throw new Error('STALE_ENTRY: This order changed. Refresh before editing.');
@@ -33,6 +101,20 @@ function processOrderEdit(payload) {
 function processOrderDelete(payload) {
   requireAppRole(payload.actor,['PurchaseCoordinator','Admin']);
   var req=payload.data || {}, reason=entryChangeReason(req);
+  if (Array.isArray(req.orderIds)) {
+    if (!req.orderIds.length) throw new Error('VALIDATION: Select a purchase order.');
+    var allOrders=listPurchaseOrders();
+    var targets=req.orderIds.map(function(id) {
+      var order=allOrders.find(function(o){return o.orderId === id;});
+      if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: This order is already deleted or cancelled.');
+      if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before deleting a received order.');
+      return order;
+    });
+    targets.forEach(function(order) {
+      processOrderCancel({actor:payload.actor,data:{orderId:order.orderId,notes:'Deleted: '+reason}});
+    });
+    return {status:'CANCELLED',orderIds:req.orderIds};
+  }
   var order=listPurchaseOrders().find(function(o){return o.orderId === req.orderId;});
   if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: This order is already deleted or cancelled.');
   if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before deleting a received order.');

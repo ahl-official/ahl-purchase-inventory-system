@@ -571,9 +571,93 @@ async function handleOrderCancel(token: string, actor: string, ctx: Ctx, data: R
   return { status: "CANCELLED" };
 }
 
-/** Ported 1:1 from EntryChanges.gs processOrderEdit. */
+/** Ported 1:1 from EntryChanges.gs processOrderEdit (also supports editing/adding/removing lines across a grouped order). */
 async function handleOrderEdit(token: string, actor: string, ctx: Ctx, data: Record<string, unknown>) {
-  entryChangeReason(data);
+  const reason = entryChangeReason(data);
+  if (Array.isArray(data.lines)) {
+    const lineEdits = data.lines as Array<Record<string, unknown>>;
+    const addedLines = (Array.isArray(data.addedLines) ? data.addedLines : []) as Array<Record<string, unknown>>;
+    const vendor = String(data.vendorId || "");
+    if (!ctx.lists.some((v) => v.Type === "VENDOR" && v.Code === vendor && isTruthy(v.Active))) throw new Error("VALIDATION: Select an active vendor.");
+    const date = resolveTxnDate(data);
+    const dateSerial = dateToSerial(date);
+    const allOrders = listPurchaseOrders(ctx);
+    const staleAgainst = (expected: Record<string, unknown> | undefined, qty: unknown, vendorId: unknown, notes: unknown, d: unknown, unitPrice: unknown) => {
+      if (!expected) return true;
+      return Number(expected.qty) !== Number(qty) || expected.vendorId !== vendorId ||
+        String(expected.notes || "") !== String(notes || "") ||
+        new Date(String(expected.date)).getTime() !== new Date(d as string | number).getTime() ||
+        (expected.unitPrice !== undefined && Number(expected.unitPrice || 0) !== Number(unitPrice || 0));
+    };
+    const preparedEdits = lineEdits.map((line) => {
+      const order = allOrders.find((o) => o.orderId === line.orderId);
+      if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: Select an active purchase order.");
+      const expected = line.expected as Record<string, unknown> | undefined;
+      if (staleAgainst(expected, order.qty, order.vendorId, order.notes, order.date, order.unitPrice)) throw new Error("STALE_ENTRY: This order changed. Refresh before editing.");
+      const removed = Boolean(line.removed) || Number(line.qty) === 0;
+      if (removed) {
+        if (order.received > 0) throw new Error(`VALIDATION: Delete or correct the receipts before removing ${order.productName}.`);
+        return { order, removed: true as const, expected };
+      }
+      const product = getProduct(ctx, order.productId);
+      const qty = positiveQuantity(line.qty, product, false);
+      if (qty < order.received) throw new Error(`VALIDATION: Ordered quantity for ${order.productName} cannot be less than the quantity already received. Edit the receipt first.`);
+      if (order.received > 0 && vendor !== order.vendorId) throw new Error("VALIDATION: A received order must keep its vendor. Correct its receipts first.");
+      const notes = line.notes == null ? String(order.notes || "") : String(line.notes).trim();
+      const changes: Record<string, unknown> = { QtyOrdered: qty, VendorID: vendor, Date: dateSerial, Notes: notes };
+      if (Object.prototype.hasOwnProperty.call(line, "unitPrice")) {
+        const price = line.unitPrice === "" || line.unitPrice == null ? "" : Number(line.unitPrice);
+        if (price !== "" && (!isFinite(price) || price < 0)) throw new Error("VALIDATION: Enter a valid unit price.");
+        changes.UnitPrice = price;
+      }
+      return { order, removed: false as const, expected, changes };
+    });
+    const preparedAdds = addedLines.map((add) => {
+      const productId = String(add.productId || "");
+      if (!productId) throw new Error("VALIDATION: Select a product for each added line.");
+      const p = getProduct(ctx, productId);
+      if (!p) throw new Error(`UNKNOWN_PRODUCT: ${productId} is not in PRODUCTS.`);
+      const qty = positiveQuantity(add.qty, p, false);
+      const price = add.unitPrice === "" || add.unitPrice == null ? "" : Number(add.unitPrice);
+      if (price !== "" && (!isFinite(price) || price < 0)) throw new Error("VALIDATION: Enter a valid unit price.");
+      return { product: p, productId, qty, unitPrice: price, notes: String(add.notes || "").trim() };
+    });
+    if (!preparedEdits.some((e) => !e.removed) && !preparedAdds.length) {
+      throw new Error("VALIDATION: Keep at least one product, or use Delete purchase order.");
+    }
+    const firstOrder = preparedEdits[0]?.order;
+    const batchId = String(data.batchId || firstOrder?.orderId || "");
+    const deliveryLocationId = String(data.deliveryLocationId || firstOrder?.deliveryLocationId || getConfig(ctx, "HeadOfficeLocationID", "LOC-01"));
+    for (const item of preparedEdits) {
+      if (item.removed) {
+        await handleOrderCancel(token, actor, ctx, { orderId: item.order.orderId, notes: `Deleted: ${reason}` });
+      } else {
+        const checkStale = (fresh: Row) => {
+          if (staleAgainst(item.expected, fresh.QtyOrdered, fresh.VendorID, fresh.Notes, serialToDate(fresh.Date).toISOString(), fresh.UnitPrice)) {
+            throw new Error("STALE_ENTRY: This order changed. Refresh before editing.");
+          }
+        };
+        await updateRow(token, "PURCHASE_ORDERS", "OrderID", String(item.order.orderId), item.changes, checkStale);
+        await auditWrite(token, actor, "order.edit", String(item.order.orderId), { before: item.order, qty: item.changes.QtyOrdered, vendorId: vendor, date, reason });
+      }
+    }
+    const addedIds: string[] = [];
+    for (const add of preparedAdds) {
+      const id = nextId("PO");
+      await appendRow(token, "PURCHASE_ORDERS", {
+        OrderID: id, Date: dateSerial, ProductID: add.productId, VendorID: vendor, QtyOrdered: add.qty,
+        UOM: add.product.PurchaseUOM || add.product.IssueUOM, RequestID: "", Status: "ORDERED", Actor: actor,
+        Notes: add.notes, DeliveryLocationID: deliveryLocationId, UnitPrice: add.unitPrice, BatchID: batchId || id,
+        ProductName: add.product.Name,
+      });
+      addedIds.push(id);
+    }
+    if (addedIds.length) {
+      await auditWrite(token, actor, "order.edit", batchId || addedIds[0], { addedOrderIds: addedIds, vendorId: vendor, date, reason });
+    }
+    return { orderIds: [...preparedEdits.filter((e) => !e.removed).map((e) => e.order.orderId), ...addedIds] };
+  }
+
   const order = listPurchaseOrders(ctx).find((o) => o.orderId === data.orderId);
   if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: Select an active purchase order.");
   const expected = data.expected as Record<string, unknown> | undefined;
@@ -612,6 +696,21 @@ async function handleOrderEdit(token: string, actor: string, ctx: Ctx, data: Rec
 /** Ported 1:1 from EntryChanges.gs processOrderDelete -- delegates to order.cancel, same as the source (no separate audit entry). */
 async function handleOrderDelete(token: string, actor: string, ctx: Ctx, data: Record<string, unknown>) {
   const reason = entryChangeReason(data);
+  if (Array.isArray(data.orderIds)) {
+    const orderIds = data.orderIds as string[];
+    if (!orderIds.length) throw new Error("VALIDATION: Select a purchase order.");
+    const allOrders = listPurchaseOrders(ctx);
+    const targets = orderIds.map((id) => {
+      const order = allOrders.find((o) => o.orderId === id);
+      if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: This order is already deleted or cancelled.");
+      if (order.received > 0) throw new Error("VALIDATION: Delete or correct the receipts before deleting a received order.");
+      return order;
+    });
+    for (const order of targets) {
+      await handleOrderCancel(token, actor, ctx, { orderId: order.orderId, notes: `Deleted: ${reason}` });
+    }
+    return { status: "CANCELLED", orderIds };
+  }
   const order = listPurchaseOrders(ctx).find((o) => o.orderId === data.orderId);
   if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: This order is already deleted or cancelled.");
   if (order.received > 0) throw new Error("VALIDATION: Delete or correct the receipts before deleting a received order.");

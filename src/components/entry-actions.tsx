@@ -36,6 +36,73 @@ export function OrderEditForm({order,catalogue:c,busy,onSubmit,mode,onClose}:{or
   return <form onSubmit={submit} className="rounded-xl border bg-muted/30 p-4"><fieldset disabled={busy} className="grid gap-4 sm:grid-cols-2"><p className="text-sm font-semibold sm:col-span-2">{order.productName} — {mode==='edit'?'Edit purchase order':'Delete purchase order'}</p>{mode==='edit'?<><label className="grid gap-2 text-sm">Ordered quantity ({order.uom})<TextInput required type="number" min={Math.max(order.received,order.uom==='PCS'?1:0.001)} step={order.uom==='PCS'?1:'any'} value={qty} onChange={e=>setQty(e.target.value)}/><span className="text-xs text-muted-foreground">Already received: {order.received} {order.uom}</span></label><label className="grid gap-2 text-sm">Order date<TextInput required type="date" max={historyDay(new Date().toISOString())} value={date} onChange={e=>setDate(e.target.value)}/></label><label className="grid gap-2 text-sm sm:col-span-2">Vendor<Select required disabled={order.received>0} value={vendor} onChange={e=>setVendor(e.target.value)}>{c.vendors.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select></label><label className="grid gap-2 text-sm">Unit price (₹)<TextInput type="number" min="0" step="0.01" value={unitPrice} onChange={e=>setUnitPrice(e.target.value)}/></label><label className="grid gap-2 text-sm">Note<TextInput value={orderNotes} onChange={e=>setOrderNotes(e.target.value)}/></label></>:<p className="text-sm sm:col-span-2">This will cancel the purchase order and remove it from the active list. Its record stays available under Show cancelled purchases.</p>}<Reason value={reason} onChange={setReason}/><Actions deleting={mode==='delete'} busy={busy} onCancel={onClose}/></fieldset></form>;
 }
 
+export function OrderEntryActions({lines,catalogue:c,busy,onSubmit}:{lines:ReceivingOrder[];catalogue:Catalogue;busy:boolean;onSubmit:EntrySubmit}) {
+  const first=lines[0];
+  const anyReceived=lines.some(o=>o.received>0);
+  const activeLines=lines.filter(o=>o.status!=='CANCELLED');
+  const [mode,setMode]=useState<'edit'|'delete'|null>(null),[reason,setReason]=useState(''),[date,setDate]=useState(historyDay(first.date)),[vendor,setVendor]=useState(first.vendorId||'');
+  const initial=()=>activeLines.map(o=>{
+    const legacy=(o.notes||'').match(/Unit price ₹([0-9.]+)/)?.[1];
+    const unitPrice=o.unitPrice!=null?String(o.unitPrice):(legacy||'');
+    const orderNotes=(o.notes||'').replace(/(?:\s*\|\s*)?Unit price ₹[0-9.]+/g,'').trim();
+    return {orderId:o.orderId,qty:String(o.qty),unitPrice,notes:orderNotes,removed:false};
+  });
+  const [edits,setEdits]=useState(initial);
+  const [addedLines,setAddedLines]=useState<Array<{id:string;productId:string;qty:string;unitPrice:string;notes:string}>>([]);
+  if(!activeLines.length||first.status==='DRAFT')return null;
+  const open=(next:'edit'|'delete')=>{setMode(next);setReason('');setEdits(initial());setAddedLines([]);setDate(historyDay(first.date));setVendor(first.vendorId||'');};
+  const change=(orderId:string,key:'qty'|'unitPrice'|'notes',value:string)=>setEdits(rows=>rows.map(r=>r.orderId===orderId?{...r,[key]:value}:r));
+  const toggleRemove=(orderId:string,removed:boolean)=>setEdits(rows=>rows.map(r=>r.orderId===orderId?{...r,removed}:r));
+  const addProduct=()=>setAddedLines(cur=>[...cur,{id:`add-${Date.now()}-${Math.random().toString(36).slice(2,6)}`,productId:'',qty:'1',unitPrice:'',notes:''}]);
+  const removeAddedProduct=(id:string)=>setAddedLines(cur=>cur.filter(a=>a.id!==id));
+  const changeAdded=(id:string,key:'productId'|'qty'|'unitPrice'|'notes',value:string)=>setAddedLines(cur=>cur.map(a=>a.id===id?{...a,[key]:value}:a));
+  const submit=async(e:FormEvent<HTMLFormElement>)=>{
+    e.preventDefault();
+    if(mode==='edit'&&addedLines.some(a=>!a.productId))return;
+    const payload=mode==='delete'?{orderIds:activeLines.map(o=>o.orderId),reason}:{
+      batchId:first.batchId||first.orderId,
+      deliveryLocationId:first.deliveryLocationId,
+      vendorId:vendor,
+      date,
+      reason,
+      lines:edits.map(ed=>{
+        const o=activeLines.find(x=>x.orderId===ed.orderId)!;
+        return {
+          orderId:ed.orderId,
+          qty:Number(ed.qty),
+          unitPrice:ed.unitPrice,
+          notes:ed.notes,
+          removed:ed.removed,
+          expected:{qty:o.qty,vendorId:o.vendorId,date:o.date,notes:o.notes||'',unitPrice:o.unitPrice??null},
+        };
+      }),
+      addedLines:addedLines.map(a=>({
+        productId:a.productId,
+        qty:Number(a.qty),
+        unitPrice:a.unitPrice===''?'':Number(a.unitPrice),
+        notes:a.notes,
+      })),
+    };
+    if(await onSubmit(mode==='delete'?'order.delete':'order.edit',payload))setMode(null);
+  };
+  return <div className="border-t px-4 py-2 sm:px-5"><Icons name={`purchase ${first.orderId}`} busy={busy} deleteDisabled={anyReceived} onEdit={()=>open('edit')} onDelete={()=>open('delete')} activeMode={mode}/>{mode&&<form onSubmit={submit} className="my-3 rounded-xl border bg-muted/30 p-4"><fieldset disabled={busy} className="grid gap-4 sm:grid-cols-2"><p className="text-sm font-semibold sm:col-span-2">{mode==='edit'?'Edit purchase order':'Delete purchase order'}</p>{mode==='delete'?<p className="text-sm sm:col-span-2">This will cancel all {activeLines.length} product lines on this purchase order and remove it from the active list. Its record stays available under Show cancelled purchases.</p>:<>
+    <label className="grid gap-2 text-sm">Order date<TextInput required type="date" max={historyDay(new Date().toISOString())} value={date} onChange={e=>setDate(e.target.value)}/></label>
+    <label className="grid gap-2 text-sm">Vendor<Select required disabled={anyReceived} value={vendor} onChange={e=>setVendor(e.target.value)}><option value="">Select vendor</option>{c.vendors.map(v=><option key={v.id} value={v.id}>{v.name}</option>)}</Select></label>
+    <div className="space-y-3 sm:col-span-2">{edits.map(edit=>{
+      const order=activeLines.find(o=>o.orderId===edit.orderId)!;
+      if(edit.removed)return <div key={edit.orderId} className="flex items-center justify-between gap-2 rounded-lg border border-dashed bg-muted/40 p-3 text-sm"><p className="text-muted-foreground"><span className="line-through">{order.productName}</span> <span className="ml-2 text-xs font-medium text-danger">Removed</span></p><Button type="button" variant="outline" size="sm" onClick={()=>toggleRemove(edit.orderId,false)}>Undo</Button></div>;
+      return <div key={edit.orderId} className="rounded-lg border bg-card p-3"><div className="mb-3 flex items-center justify-between gap-2"><div><p className="text-sm font-medium">{order.productName}</p><p className="text-xs text-muted-foreground">{order.orderId} · Already received: {order.received} {order.uom}</p></div><Button type="button" variant="ghost" size="icon" className="size-8 text-danger shrink-0" disabled={order.received>0} onClick={()=>toggleRemove(edit.orderId,true)} title={order.received>0?'Delete the receipts first':`Remove ${order.productName}`} aria-label={`Remove ${order.productName}`}><Trash2 className="size-4"/></Button></div><div className="grid gap-3 sm:grid-cols-3"><label className="grid gap-2 text-sm">Ordered ({order.uom})<TextInput required type="number" min={Math.max(order.received,order.uom==='PCS'?1:0.001)} step={order.uom==='PCS'?1:'any'} value={edit.qty} onChange={e=>change(edit.orderId,'qty',e.target.value)}/></label><label className="grid gap-2 text-sm">Unit price (₹)<TextInput type="number" min="0" step="0.01" value={edit.unitPrice} onChange={e=>change(edit.orderId,'unitPrice',e.target.value)}/></label><label className="grid gap-2 text-sm">Note<TextInput value={edit.notes} onChange={e=>change(edit.orderId,'notes',e.target.value)}/></label></div></div>;
+    })}
+    {addedLines.map(add=>{
+      const prod=c.products.find(p=>p.id===add.productId);
+      const uom=prod?(prod.purchaseUom||prod.uom||'PCS'):'Unit';
+      const vendorProducts=vendor?c.products.filter(p=>p.vendorId===vendor):[];
+      const otherProducts=vendor?c.products.filter(p=>p.vendorId!==vendor):c.products;
+      return <div key={add.id} className="rounded-lg border border-dashed border-primary/50 bg-card p-3"><div className="mb-3 flex items-start justify-between gap-2"><label className="grid flex-1 gap-1 text-sm font-medium"><span className="text-xs text-muted-foreground">Product to add</span><Select required value={add.productId} onChange={e=>changeAdded(add.id,'productId',e.target.value)}><option value="">Select product to add</option>{vendorProducts.length>0&&<optgroup label={`${c.vendors.find(v=>v.id===vendor)?.name||'Vendor'} products`}>{vendorProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</optgroup>}<optgroup label={vendorProducts.length>0?'Other products':'All products'}>{otherProducts.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</optgroup></Select></label><Button type="button" variant="ghost" size="icon" className="size-9 text-danger mt-5" onClick={()=>removeAddedProduct(add.id)} title="Remove added product" aria-label="Remove added product"><Trash2 className="size-4"/></Button></div><div className="grid gap-3 sm:grid-cols-3"><label className="grid gap-2 text-sm">Ordered ({uom})<TextInput required type="number" min={uom==='PCS'?1:0.001} step={uom==='PCS'?1:'any'} value={add.qty} onChange={e=>changeAdded(add.id,'qty',e.target.value)}/></label><label className="grid gap-2 text-sm">Unit price (₹)<TextInput type="number" min="0" step="0.01" value={add.unitPrice} placeholder="0.00" onChange={e=>changeAdded(add.id,'unitPrice',e.target.value)}/></label><label className="grid gap-2 text-sm">Note<TextInput value={add.notes} onChange={e=>changeAdded(add.id,'notes',e.target.value)}/></label></div></div>;
+    })}
+    <div className="flex flex-wrap items-center justify-between gap-2 pt-1"><p className="text-xs text-muted-foreground">Edit quantities, prices or remove unreceived products. Cancelled orders remain under Show cancelled purchases.</p><Button type="button" variant="outline" size="sm" onClick={addProduct}>+ Add product</Button></div></div></>}<Reason value={reason} onChange={setReason}/><Actions deleting={mode==='delete'} busy={busy} onCancel={()=>setMode(null)}/></fieldset></form>}</div>;
+}
+
 export function ReceiptEntryActions({lines,catalogue:c,busy,onSubmit}:{lines:MovementHistory[];catalogue:Catalogue;busy:boolean;onSubmit:EntrySubmit}) {
   const first=lines[0];
   const [mode,setMode]=useState<'edit'|'delete'|null>(null),[reason,setReason]=useState(''),[date,setDate]=useState(historyDay(first.date)),[vendor,setVendor]=useState(first.vendorId||''),[invoice,setInvoice]=useState(first.invoiceNo||''),[notes,setNotes]=useState('');

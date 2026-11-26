@@ -23,7 +23,8 @@ function fixture({issued=0,reserved=0,role='PurchaseCoordinator',receipt=true}={
       setValues:values=>{writes++;values.forEach((row,i)=>{data[name][start-2+i]??=Array(headers[name].length).fill('');row.forEach((v,j)=>{data[name][start-2+i][col-1+j]=v;});});},
     }),
   });
-  const ctx=vm.createContext({readAll,table:name=>({sheet:sheet(name),headers:headers[name],idx:Object.fromEntries(headers[name].map((h,i)=>[h,i]))}),getConfig:(_k,f)=>f,getUser:()=>({Role:role}),appRole:x=>x,isTruthy:Boolean,getProduct:id=>({ProductID:id,Name:id,IssueUOM:id==='A'?'ML':'PCS',PurchaseUOM:id==='A'?'BOTTLE':'PCS'}),nextId:prefix=>`${prefix}-${++sequence}`,ensureColumn:()=>{},audit:()=>{},Utilities:{formatDate:d=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata'}).format(d)},resolveTxnDate:r=>new Date(r.date+'T12:00:00Z'),findRecord:(name,key,id)=>readAll(name).find(r=>r[key]===id),console});
+  const appendRecord=(name,rec)=>{data[name].push(headers[name].map(h=>rec[h]??''));};
+  const ctx=vm.createContext({readAll,appendRecord,table:name=>({sheet:sheet(name),headers:headers[name],idx:Object.fromEntries(headers[name].map((h,i)=>[h,i]))}),getConfig:(_k,f)=>f,getUser:()=>({Role:role}),appRole:x=>x,isTruthy:Boolean,getProduct:id=>({ProductID:id,Name:id,IssueUOM:id==='A'?'ML':'PCS',PurchaseUOM:id==='A'?'BOTTLE':'PCS'}),nextId:prefix=>`${prefix}-${++sequence}`,ensureColumn:()=>{},audit:()=>{},Utilities:{formatDate:d=>new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Kolkata'}).format(d)},resolveTxnDate:r=>new Date(r.date+'T12:00:00Z'),findRecord:(name,key,id)=>readAll(name).find(r=>r[key]===id),console});
   ctx.computeAvailableBalance=(productId,locationId)=>readAll('LEDGER').reduce((sum,r)=>r.ProductID===productId&&r.LocationID===locationId&&r.Status!=='VOID'?sum+Number(r.QtyBase)*Number(r.Direction):sum,0)-(productId==='A'?reserved:0);
   for(const file of ['Operations.gs','EntryChanges.gs'])vm.runInContext(fs.readFileSync(new URL('../apps-script/'+file,import.meta.url),'utf8'),ctx);
   const base={txnIds:['R1','R2'],reason:'Correct delivery',date:'2026-10-20',vendorId:'V1',invoiceNo:'INV1',lines:[{txnId:'R1',qty:3,amount:300,gstAmount:54},{txnId:'R2',qty:2,amount:0,gstAmount:0}]};
@@ -119,5 +120,31 @@ for(const extra of [{qty:4},{vendorId:'V2'}]) {
   assert.equal(ledger[0].Status, 'VOID');
   assert.equal(ledger[1].Status, 'RECEIVED');
   assert.equal(ledger[1].Qty, 3);
+}
+{
+  const f=fixture({receipt:false});
+  // Group order edit: edit PO1, remove PO2, add a new product B
+  f.ctx.processOrderEdit({
+    actor:'test',
+    data:{
+      batchId:'PO1',
+      deliveryLocationId:'LOC-01',
+      vendorId:'V1',
+      date:'2026-10-20',
+      reason:'Update order',
+      lines:[
+        {orderId:'PO1',qty:8,unitPrice:120,notes:'Updated A',removed:false,expected:{qty:10,vendorId:'V1',date:f.dates,notes:''}},
+        {orderId:'PO2',qty:4,unitPrice:0,notes:'',removed:true,expected:{qty:4,vendorId:'V1',date:f.dates,notes:''}},
+      ],
+      addedLines:[{productId:'B',qty:6,unitPrice:50,notes:'Added B'}],
+    },
+  });
+  const pos=f.readAll('PURCHASE_ORDERS');
+  assert.equal(pos.length,3);
+  assert.equal(pos[0].QtyOrdered,8);
+  assert.equal(pos[0].UnitPrice,120);
+  assert.equal(pos[1].Status,'CANCELLED');
+  assert.equal(pos[2].ProductID,'B');
+  assert.equal(pos[2].QtyOrdered,6);
 }
 console.log('Purchase/receipt edit and delete checks passed; no live data used.');

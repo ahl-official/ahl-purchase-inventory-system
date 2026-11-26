@@ -10,7 +10,7 @@ import type { AppsScriptAction } from '@/lib/api';
 export interface ReceivingOrder {
   orderId:string; date:string; productId:string; productName:string; vendorId:string;
   qty:number; received:number; remaining:number; uom:string; status:string; deliveryLocationId:string;
-  notes?:string; unitPrice?:number|null;
+  notes?:string; unitPrice?:number|null; batchId?:string;
 }
 
 const money=(amount:number)=>new Intl.NumberFormat('en-IN',{style:'currency',currency:'INR'}).format(amount);
