@@ -217,6 +217,27 @@ async function updateRow(token: string, sheetName: string, keyColumn: string, ke
   return target.rowNumber;
 }
 
+/** Deletes rows from a sheet by row number (1-indexed). Deletes in descending order so earlier row numbers stay valid. */
+async function deleteRows(token: string, sheetName: string, rowNumbers: number[]): Promise<void> {
+  if (!rowNumbers.length) return;
+  const { sheetId } = await getSheetGrid(token, sheetName);
+  const sorted = [...rowNumbers].sort((a, b) => b - a);
+  const requests = sorted.map((rowNum) => ({
+    deleteDimension: {
+      range: {
+        sheetId,
+        dimension: "ROWS",
+        startIndex: rowNum - 1,
+        endIndex: rowNum,
+      },
+    },
+  }));
+  await sheetsFetch(token, ":batchUpdate", {
+    method: "POST",
+    body: JSON.stringify({ requests }),
+  });
+}
+
 /** Matches Apps Script's nextId: `${prefix}-${first 8 hex chars of a UUID, uppercased}`. */
 function nextId(prefix: string): string {
   return `${prefix}-${randomUUID().slice(0, 8).toUpperCase()}`;
@@ -664,12 +685,74 @@ async function handleReceiptChange(token: string, actor: string, ctx: Ctx, data:
     const qtyBase = (qty * Number(row.QtyBase)) / Number(row.Qty);
     deltas[stockKey].qty += qtyBase;
     if (row.PORef) newByOrder[String(row.PORef)] = (newByOrder[String(row.PORef)] || 0) + qty;
+    const userNotes = String(data.notes || "").trim();
+    const baseNotes = userNotes || String(row.Notes || "").split(" | Edited from ")[0].split(" | Added to invoice: ")[0].trim();
     replacements.push({
       ...row, TxnID: nextId("TXN"), ReceiptID: receiptId, Date: date, VendorID: vendor,
       InvoiceNo: String(data.invoiceNo || "").trim(), Qty: qty, QtyBase: qtyBase, Amount: amount, GSTAmount: gst,
       GSTPercent: amount !== "" && Number(amount) > 0 && gst !== "" ? (Number(gst) / Number(amount)) * 100 : "",
-      Actor: actor, Status: "RECEIVED", Notes: `${String(data.notes || "").trim()} | Edited from ${row.TxnID}: ${reason}`,
+      Actor: actor, Status: "RECEIVED", Notes: [baseNotes, `Edited from ${row.TxnID}: ${reason}`].filter(Boolean).join(" | "),
     });
+  }
+
+  const addedLines = (data.addedLines as Array<Record<string, unknown>> | undefined) || [];
+  if (!deleting && addedLines.length > 0) {
+    for (const add of addedLines) {
+      const productId = String(add.productId || "");
+      if (!productId) throw new Error("VALIDATION: Select a product for each added line.");
+      const product = getProduct(ctx, productId);
+      if (!product) throw new Error(`UNKNOWN_PRODUCT: ${productId} is not in PRODUCTS.`);
+      const qty = Number(add.qty);
+      const uom = String(product.PurchaseUOM || product.IssueUOM || "PCS");
+      if (!isFinite(qty) || qty <= 0 || (uom === "PCS" && Math.floor(qty) !== qty)) {
+        throw new Error(`VALIDATION: Enter a valid received quantity for ${product.Name || productId}.`);
+      }
+      const amount = add.amount === "" || add.amount == null ? "" : Number(add.amount);
+      const gst = add.gstAmount === "" || add.gstAmount == null ? "" : Number(add.gstAmount);
+      if ((amount !== "" && (!isFinite(amount) || amount < 0)) || (gst !== "" && (!isFinite(gst) || gst < 0))) {
+        throw new Error("VALIDATION: Amount and GST must be zero or greater.");
+      }
+      const conv = Number(product.ConvFactor) || 1;
+      const qtyBase = qty * conv;
+      const locationId = String(add.locationId || selected[0].LocationID || getConfig(ctx, "HeadOfficeLocationID", "LOC-01"));
+      const stockKey = JSON.stringify([productId, locationId]);
+      if (!deltas[stockKey]) deltas[stockKey] = { productId, locationId, qty: 0 };
+      deltas[stockKey].qty += qtyBase;
+
+      const firstRow = selected[0];
+      const gstPercent = amount !== "" && Number(amount) > 0 && gst !== "" ? (Number(gst) / Number(amount)) * 100 : "";
+      const totalAmount = amount === "" && gst === "" ? "" : (amount === "" ? 0 : Number(amount)) + (gst === "" ? 0 : Number(gst));
+      const userNotes = String(data.notes || "").trim();
+      const baseNotes = userNotes || String(firstRow.Notes || "").split(" | Edited from ")[0].split(" | Added to invoice: ")[0].trim();
+
+      replacements.push({
+        TxnID: nextId("TXN"),
+        ReceiptID: receiptId,
+        Date: date,
+        Type: "RECEIPT",
+        Direction: 1,
+        ProductID: productId,
+        Qty: qty,
+        UOM: uom,
+        QtyBase: qtyBase,
+        LocationID: locationId,
+        CategoryID: product.CategoryID || firstRow.CategoryID || "",
+        VendorID: vendor,
+        PORef: String(add.poRef || ""),
+        InvoiceNo: String(data.invoiceNo || "").trim(),
+        Amount: amount,
+        GSTPercent: gstPercent,
+        GSTAmount: gst,
+        BillPhotoURL: firstRow.BillPhotoURL || "",
+        ProductPhotoURL: "",
+        ReceivedByUserId: firstRow.ReceivedByUserId || "",
+        Actor: actor,
+        Status: "RECEIVED",
+        Notes: [baseNotes, `Added to invoice: ${reason}`].filter(Boolean).join(" | "),
+        ProductName: product.Name,
+        TotalAmount: totalAmount,
+      });
+    }
   }
   if (!deleting && !replacements.length) throw new Error("VALIDATION: Keep at least one received product, or use Delete receipt.");
   for (const delta of Object.values(deltas)) {
@@ -688,11 +771,34 @@ async function handleReceiptChange(token: string, actor: string, ctx: Ctx, data:
 
   // Replacements first, voids last (see function doc) -- a mid-sequence failure over-counts stock, never under-counts it.
   await appendRows(token, "LEDGER", replacements);
-  for (const row of selected) {
+
+  const voidRows = selected.filter((r) => {
+    const line = lines ? lines.find((l) => l.txnId === r.TxnID) : null;
+    return !line || Number(line.qty) > 0;
+  });
+  const removedRows = selected.filter((r) => {
+    const line = lines ? lines.find((l) => l.txnId === r.TxnID) : null;
+    return line && Number(line.qty) === 0;
+  });
+
+  for (const row of (deleting ? selected : voidRows)) {
     const suffix = ` | ${deleting ? "Deleted" : "Replaced"} by ${actor}: ${reason}`;
     await updateRow(token, "LEDGER", "TxnID", String(row.TxnID), { Status: "VOID", Notes: `${String(row.Notes || "")}${suffix}` }, (fresh) => {
       if (String(fresh.Status) === "VOID") throw new Error("STALE_ENTRY: This receipt changed or was deleted. Refresh history.");
     });
+  }
+
+  // Removed products vanish completely from the sheet and from history
+  if (!deleting && removedRows.length > 0) {
+    const { rows: freshRows } = await readTabRaw(token, "LEDGER");
+    const rowNumbersToDelete: number[] = [];
+    for (const r of removedRows) {
+      const match = freshRows.find((fr) => String(fr.data.TxnID) === String(r.TxnID));
+      if (match) rowNumbersToDelete.push(match.rowNumber);
+    }
+    if (rowNumbersToDelete.length > 0) {
+      await deleteRows(token, "LEDGER", rowNumbersToDelete);
+    }
   }
 
   await auditWrite(token, actor, deleting ? "receipt.delete" : "receipt.edit", String(selected[0].TxnID), { originalTxnIds: txnIds, replacementTxnIds: replacements.map((r) => r.TxnID), reason });

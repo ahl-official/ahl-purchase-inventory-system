@@ -73,9 +73,60 @@ function processReceiptChange(payload, deleting) {
     replacement.Qty=qty; replacement.QtyBase=qtyBase; replacement.Amount=amount;
     replacement.GSTAmount=gst; replacement.GSTPercent=amount > 0 && gst !== '' ? gst/amount*100 : '';
     replacement.Actor=payload.actor; replacement.Status='RECEIVED';
-    replacement.Notes=String(req.notes || '').trim()+' | Edited from '+row.TxnID+': '+reason;
+    var userNotes=String(req.notes || '').trim();
+    var baseNotes=userNotes || String(row.Notes || '').split(' | Edited from ')[0].split(' | Added to invoice: ')[0].trim();
+    replacement.Notes=[baseNotes, 'Edited from '+row.TxnID+': '+reason].filter(Boolean).join(' | ');
     replacements.push(replacement);
   });
+  var addedLines=Array.isArray(req.addedLines) ? req.addedLines : [];
+  if (!deleting && addedLines.length) {
+    addedLines.forEach(function(add) {
+      var productId=String(add.productId || '');
+      if (!productId) throw new Error('VALIDATION: Select a product for each added line.');
+      var product=typeof getProduct==='function' ? getProduct(productId) : readAll('PRODUCTS').find(function(p){return p.ProductID===productId;});
+      if (!product) throw new Error('UNKNOWN_PRODUCT: '+productId+' is not in PRODUCTS.');
+      var qty=Number(add.qty);
+      var uom=String(product.PurchaseUOM || product.IssueUOM || 'PCS');
+      if (!isFinite(qty) || qty <= 0 || (uom === 'PCS' && Math.floor(qty) !== qty)) throw new Error('VALIDATION: Enter a valid received quantity for '+(product.Name || productId)+'.');
+      var amount=add.amount === '' || add.amount == null ? '' : Number(add.amount);
+      var gst=add.gstAmount === '' || add.gstAmount == null ? '' : Number(add.gstAmount);
+      if ((amount !== '' && (!isFinite(amount) || amount < 0)) || (gst !== '' && (!isFinite(gst) || gst < 0))) throw new Error('VALIDATION: Amount and GST must be zero or greater.');
+      var conv=Number(product.ConvFactor) || 1;
+      var qtyBase=qty*conv;
+      var locationId=String(add.locationId || selected[0].LocationID || 'LOC-01');
+      var stockKey=JSON.stringify([productId,locationId]);
+      if (!deltas[stockKey]) deltas[stockKey]={productId:productId,locationId:locationId,qty:0};
+      deltas[stockKey].qty += qtyBase;
+
+      var replacement={};
+      Object.keys(selected[0]).forEach(function(k){replacement[k]=selected[0][k];});
+      replacement.TxnID=nextId('TXN');
+      replacement.ReceiptID=receiptId;
+      replacement.Date=date;
+      replacement.Type='RECEIPT';
+      replacement.Direction=1;
+      replacement.ProductID=productId;
+      replacement.Qty=qty;
+      replacement.UOM=uom;
+      replacement.QtyBase=qtyBase;
+      replacement.LocationID=locationId;
+      replacement.CategoryID=product.CategoryID || selected[0].CategoryID || '';
+      replacement.VendorID=vendor;
+      replacement.PORef=String(add.poRef || '');
+      replacement.InvoiceNo=String(req.invoiceNo || '').trim();
+      replacement.Amount=amount;
+      replacement.GSTAmount=gst;
+      replacement.GSTPercent=amount > 0 && gst !== '' ? gst/amount*100 : '';
+      replacement.Actor=payload.actor;
+      replacement.Status='RECEIVED';
+      var userNotes=String(req.notes || '').trim();
+      var baseNotes=userNotes || String(selected[0].Notes || '').split(' | Edited from ')[0].split(' | Added to invoice: ')[0].trim();
+      replacement.Notes=[baseNotes, 'Added to invoice: '+reason].filter(Boolean).join(' | ');
+      replacement.ProductName=product.Name;
+      replacement.TotalAmount=(amount === '' && gst === '') ? '' : ((Number(amount) || 0) + (Number(gst) || 0));
+      replacements.push(replacement);
+    });
+  }
   if (!deleting && !replacements.length) throw new Error('VALIDATION: Keep at least one received product, or use Delete receipt.');
   Object.keys(deltas).forEach(function(k){var d=deltas[k];if (computeAvailableBalance(d.productId,d.locationId)+d.qty < -0.000001) throw new Error('INSUFFICIENT_STOCK: This stock has been issued or reserved. Return or correct those movements before reducing this receipt.');});
   if (!deleting) {
@@ -91,6 +142,11 @@ function processReceiptChange(payload, deleting) {
   // quantities, dates and amounts remain available for review. Unrelated rows are preserved.
   var t=table('LEDGER'), last=t.sheet.getLastRow();
   if (last+replacements.length > t.sheet.getMaxRows()) t.sheet.insertRowsAfter(t.sheet.getMaxRows(),last+replacements.length-t.sheet.getMaxRows());
+  var removedTxnIds = (!deleting && req.lines) ? selected.filter(function(r) {
+    var line = req.lines.find(function(l){ return l.txnId === r.TxnID; });
+    return line && Number(line.qty) === 0;
+  }).map(function(r){ return r.TxnID; }) : [];
+
   var ids=t.sheet.getRange(2,t.idx.TxnID+1,last-1,1).getValues();
   var first=ids.findIndex(function(r){return req.txnIds.indexOf(r[0]) >= 0;})+2;
   if (first < 2) throw new Error('STALE_ENTRY: Receipt no longer exists.');
@@ -101,6 +157,20 @@ function processReceiptChange(payload, deleting) {
   });
   replacements.forEach(function(record){values.push(t.headers.map(function(header){return record[header] == null ? '' : record[header];}));});
   t.sheet.getRange(first,1,values.length,t.headers.length).setValues(values);
+
+  if (removedTxnIds.length && typeof t.sheet.deleteRow === 'function') {
+    var freshLast = t.sheet.getLastRow();
+    if (freshLast >= 2) {
+      var checkIds = t.sheet.getRange(2, t.idx.TxnID + 1, freshLast - 1, 1).getValues();
+      var rowsToDelete = [];
+      checkIds.forEach(function(r, idx){
+        if (removedTxnIds.indexOf(r[0]) >= 0) rowsToDelete.push(idx + 2);
+      });
+      rowsToDelete.sort(function(a, b){ return b - a; }).forEach(function(rowNum){
+        t.sheet.deleteRow(rowNum);
+      });
+    }
+  }
   audit(payload.actor,deleting?'receipt.delete':'receipt.edit',selected[0].TxnID,{originalTxnIds:req.txnIds,replacementTxnIds:replacements.map(function(r){return r.TxnID;}),reason:reason});
   return {deleted:deleting,receiptId:receiptId,txnIds:replacements.map(function(r){return r.TxnID;})};
 }

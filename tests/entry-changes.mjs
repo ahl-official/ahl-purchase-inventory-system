@@ -16,6 +16,7 @@ function fixture({issued=0,reserved=0,role='PurchaseCoordinator',receipt=true}={
   const readAll=name=>data[name].map(row=>Object.fromEntries(headers[name].map((h,i)=>[h,row[i]??''])));
   const sheet=name=>({
     getLastRow:()=>data[name].length+1,getMaxRows:()=>1000,insertRowsAfter:()=>{},
+    deleteRow:rowNum=>{data[name].splice(rowNum-2,1);},
     getRange:(start,col,count=1,width=1)=>({
       getValues:()=>Array.from({length:count},(_,i)=>Array.from({length:width},(_,j)=>data[name][start-2+i]?.[col-1+j]??'')),
       getFormulas:()=>Array.from({length:count},()=>Array(width).fill('')),
@@ -87,5 +88,36 @@ for(const extra of [{qty:4},{vendorId:'V2'}]) {
   f.ctx.processOrderEdit({actor:'test',data:{orderId:'PO1',reason:'Set price',qty:10,vendorId:'V1',date:'2026-10-20',expected:{qty:10,vendorId:'V1',date:f.dates},unitPrice:45.5}});
   assert.equal(f.ctx.listPurchaseOrders().find(o=>o.orderId==='PO1').unitPrice,45.5);
   assert.throws(()=>f.ctx.processOrderEdit({actor:'test',data:{orderId:'PO1',reason:'Stale price',qty:10,vendorId:'V1',date:'2026-10-20',expected:{qty:10,vendorId:'V1',date:f.dates,unitPrice:0}}}),/STALE_ENTRY/);
+}
+{
+  const f=fixture();
+  f.change(false, {
+    addedLines: [{ productId: 'B', qty: 3, amount: 60, gstAmount: 10.8 }]
+  });
+  const ledger=f.readAll('LEDGER');
+  assert.equal(ledger.length, 5); // 2 originals (VOID) + 2 edited replacements + 1 added replacement
+  const added=ledger[4];
+  assert.equal(added.Status, 'RECEIVED');
+  assert.equal(added.ProductID, 'B');
+  assert.equal(added.Qty, 3);
+  assert.equal(added.Amount, 60);
+  assert.equal(added.GSTAmount, 10.8);
+  assert.equal(added.ReceiptID, ledger[2].ReceiptID);
+  assert.match(added.Notes, /Added to invoice: Correct delivery/);
+}
+{
+  const f=fixture();
+  // R2 removed (qty: 0)
+  f.change(false, {
+    lines: [{ txnId: 'R1', qty: 3, amount: 300, gstAmount: 54 }, { txnId: 'R2', qty: 0, amount: 0, gstAmount: 0 }]
+  });
+  const ledger=f.readAll('LEDGER');
+  // R2 was removed completely: R1 original (VOID) + R1 replacement (RECEIVED) = 2 rows
+  assert.equal(ledger.some(r => r.TxnID === 'R2'), false);
+  assert.equal(ledger.length, 2);
+  assert.equal(ledger[0].TxnID, 'R1');
+  assert.equal(ledger[0].Status, 'VOID');
+  assert.equal(ledger[1].Status, 'RECEIVED');
+  assert.equal(ledger[1].Qty, 3);
 }
 console.log('Purchase/receipt edit and delete checks passed; no live data used.');

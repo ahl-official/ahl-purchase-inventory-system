@@ -56,6 +56,16 @@ function sheetsMock(tabs) {
           if (entry) entry.columnCount += req.appendDimension.length;
           calls.gridGrow.push(req.appendDimension);
         }
+        if (req.deleteDimension) {
+          const sheetId = req.deleteDimension.range.sheetId;
+          const tabEntry = Object.entries(grid).find(([, g]) => g.sheetId === sheetId);
+          const t = tabEntry && tabs[tabEntry[0]];
+          if (t && req.deleteDimension.range.dimension === 'ROWS') {
+            const start = req.deleteDimension.range.startIndex - 1;
+            const count = req.deleteDimension.range.endIndex - req.deleteDimension.range.startIndex;
+            t.rows.splice(start, count);
+          }
+        }
         if (req.sortRange) {
           const sheetId = req.sortRange.range.sheetId;
           const tabEntry = Object.entries(grid).find(([, g]) => g.sheetId === sheetId);
