@@ -64,7 +64,7 @@ for(const extra of [
   const f=fixture({role:'ProductDistributor'});assert.throws(()=>f.change(),/FORBIDDEN/);assert.equal(f.writes(),0);
 }
 {
-  const f=fixture();assert.throws(()=>f.ctx.processOrderDelete({actor:'test',data:{orderId:'PO1',reason:'Wrong purchase'}}),/VALIDATION/);assert.equal(f.writes(),0);
+  const f=fixture();f.ctx.processOrderDelete({actor:'test',data:{orderId:'PO1',reason:'Wrong purchase'}});assert.equal(f.readAll('PURCHASE_ORDERS')[0].Status,'CANCELLED');
 }
 {
   const f=fixture({receipt:false});f.ctx.processOrderDelete({actor:'test',data:{orderId:'PO1',reason:'Wrong purchase'}});assert.equal(f.readAll('PURCHASE_ORDERS')[0].Status,'CANCELLED');

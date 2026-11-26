@@ -7,7 +7,7 @@
  *
  * SERVER ONLY. GOOGLE_SERVICE_ACCOUNT_KEY must never reach the client.
  */
-import { createSign } from "node:crypto";
+import { createSign, timingSafeEqual } from "node:crypto";
 import { recentHistory } from './movement-history';
 
 export type Row = Record<string, string | number>;
@@ -354,7 +354,7 @@ function getOperations(ctx: Ctx, actor: string) {
     orders: listPurchaseOrders(ctx),
     opening: listOpeningCounts(ctx, actor),
     serviceRecipes: getServiceRecipes(ctx),
-    history: recentHistory(ctx.ledger.map((r) => ({ txnId: String(r.TxnID), date: serialToIso(r.Date), productId: String(r.ProductID), qty: Number(r.Qty), uom: String(r.UOM), type: String(r.Type), locationId: String(r.LocationID), personId: String(r.PersonID||''), status: String(r.Status), notes: String(r.Notes || ''), vendorId:String(r.VendorID||''), invoiceNo:String(r.InvoiceNo||''), receiptId:String(r.ReceiptID||''), poRef:String(r.PORef||''), billPhotoUrl:String(r.BillPhotoURL||''), amount:r.Amount===''||r.Amount==null?null:Number(r.Amount), gstAmount:r.GSTAmount===''||r.GSTAmount==null?null:Number(r.GSTAmount) }))),
+    history: recentHistory(ctx.ledger.map((r) => ({ txnId: String(r.TxnID), date: serialToIso(r.Date), productId: String(r.ProductID), qty: Number(r.Qty), uom: String(r.UOM), type: String(r.Type), locationId: String(r.LocationID), personId: String(r.PersonID || ''), status: String(r.Status), notes: String(r.Notes || ''), vendorId: String(r.VendorID || ''), invoiceNo: String(r.InvoiceNo || ''), receiptId: String(r.ReceiptID || ''), poRef: String(r.PORef || ''), billPhotoUrl: String(r.BillPhotoURL || ''), amount: r.Amount === '' || r.Amount == null ? null : Number(r.Amount), gstAmount: r.GSTAmount === '' || r.GSTAmount == null ? null : Number(r.GSTAmount) }))),
   };
 }
 
@@ -405,6 +405,48 @@ function getInventoryReport(ctx: Ctx, month?: string) {
 
 export const DIRECT_READ_ACTIONS = ["operations.read", "catalogue.read", "dashboard.read", "handover.list", "opening.list", "inventoryReport.read"] as const;
 export type DirectReadAction = (typeof DIRECT_READ_ACTIONS)[number];
+
+/** Fast direct login check against PEOPLE + USER tabs, skipping Apps Script cold starts. */
+export async function verifyLoginDirect(emailInput: string, passwordInput: string): Promise<{
+  id: string; email: string; name: string; role: "Admin" | "PurchaseCoordinator" | "ProductDistributor"; branchId: string;
+} | null> {
+  const email = String(emailInput || "").trim().toLowerCase();
+  const suppliedPassword = String(passwordInput || "");
+  if (!email || !suppliedPassword) return null;
+
+  const sheetId = requireEnv("GOOGLE_SHEET_ID");
+  const token = await getAccessToken();
+  const url = new URL(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchGet`);
+  url.searchParams.append("ranges", "PEOPLE!A1:AZ2000");
+  url.searchParams.append("ranges", "USER!A1:Z2000");
+  url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE");
+  url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER");
+
+  const res = await fetch(url.toString(), { headers: { Authorization: `Bearer ${token}` }, cache: "no-store" });
+  const json = await res.json();
+  if (!res.ok) throw new Error(`DIRECT_READ_UNAVAILABLE: Sheets API error: ${json.error?.message || res.status}`);
+
+  const people = parseTable(json.valueRanges[0]?.values || []);
+  const creds = parseTable(json.valueRanges[1]?.values || []);
+  const user = findRecord(people, "Email", email);
+  const credential = findRecord(creds, "UserID", email);
+  if (!user || !credential || !isTruthy(user.Active) || !isTruthy(credential.Active)) return null;
+
+  const expected = Buffer.from(String(credential.Password || ""), "utf8");
+  const actual = Buffer.from(suppliedPassword, "utf8");
+  if (!expected.length || expected.length !== actual.length || !timingSafeEqual(expected, actual)) return null;
+
+  const role = appRole(user.Role) as "Admin" | "PurchaseCoordinator" | "ProductDistributor" | "";
+  if (!role) return null;
+
+  return {
+    id: String(user.UserID || email),
+    email,
+    name: String(user.Name || email),
+    role,
+    branchId: String(user.LocationID || "HO"),
+  };
+}
 
 export async function readDirect(action: DirectReadAction, actor: string, data: Record<string, unknown>) {
   const ctx = await loadContext();

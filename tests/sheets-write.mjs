@@ -118,6 +118,20 @@ function sheetsMock(tabs) {
       const valueRanges = ranges.map((r) => { const t = tabs[r.split('!')[0]]; return { values: t ? [t.headers, ...t.rows] : [] }; });
       return { ok: true, status: 200, json: async () => ({ valueRanges }) };
     }
+    if (u.includes('/values:batchUpdate')) {
+      const body = JSON.parse(init.body);
+      for (const item of body.data || []) {
+        const [tabPart, cellPart] = item.range.split('!');
+        const t = tabs[tabPart];
+        const rowMatch = cellPart.match(/^[A-Z]+(\d+):/);
+        if (t && rowMatch) {
+          const row = Number(rowMatch[1]);
+          calls.update.push({ tab: tabPart, row, values: item.values[0] });
+          t.rows[row - 2] = item.values[0];
+        }
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
     const method = (init && init.method) || 'GET';
     const name = tabName(u);
     const tab = tabs[name];
@@ -217,8 +231,8 @@ function fixture({ role = 'PurchaseCoordinator', active = true } = {}) {
   // modules, without touching disk.
   const writeRequire = (path) => (
     path === './sheets-direct' ? sheetsDirectExports :
-    path === './movement-history' ? movementHistoryExports :
-    path === './drive-write' ? driveWriteExports : require(path)
+      path === './movement-history' ? movementHistoryExports :
+        path === './drive-write' ? driveWriteExports : require(path)
   );
   const sheetsWrite = loadModule(sheetsWriteCompiled, writeRequire, mock.fetchImpl, 'sheets-write.js');
 
@@ -522,11 +536,12 @@ await (async () => {
   assert.equal(mock.calls.append.some(c => c.tab === 'AUDIT' && c.values[0].includes('order.cancel')), true);
 })();
 await (async () => {
-  // A partially received order cannot be deleted -- the receipts must be corrected first.
+  // A partially received order can also be deleted (cancels the PO while keeping existing receipts).
   const { writeDirect, tabs } = fixture();
   const created = await writeDirect('order.create', 'purchase@ahl.com', { productId: 'PRD-0001', vendorId: 'VND-1', qty: 10, operationId: opId() });
   tabs.LEDGER.rows.push(rowFor(tabs, 'LEDGER', { Type: 'RECEIPT', Status: 'POSTED', PORef: created.orderId, Qty: 5, QtyBase: 5, ProductID: 'PRD-0001', LocationID: 'LOC-01', Direction: 1 }));
-  await assert.rejects(() => writeDirect('order.delete', 'purchase@ahl.com', { orderId: created.orderId, reason: 'Entered by mistake', operationId: opId() }), /VALIDATION/);
+  const result = await writeDirect('order.delete', 'purchase@ahl.com', { orderId: created.orderId, reason: 'Entered by mistake', operationId: opId() });
+  assert.equal(result.status, 'CANCELLED');
 })();
 
 // ---- receipt.edit ----

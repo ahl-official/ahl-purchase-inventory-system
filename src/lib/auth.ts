@@ -1,6 +1,7 @@
 import NextAuth from "next-auth";
 import Credentials from "next-auth/providers/credentials";
 import { callAppsScript } from "@/lib/api";
+import { verifyLoginDirect } from "@/lib/sheets-direct";
 import { authConfig } from "@/lib/auth.config";
 
 interface DatabaseLogin {
@@ -24,6 +25,13 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
 
         const email = String(credentials.email).trim().toLowerCase();
         const password = String(credentials.password);
+
+        try {
+          return await verifyLoginDirect(email, password);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.startsWith("DIRECT_READ_UNAVAILABLE")) return null;
+        }
 
         const result = await callAppsScript<DatabaseLogin, { email: string; password: string }>({
           action: "auth.login",

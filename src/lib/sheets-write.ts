@@ -99,6 +99,13 @@ async function readTabRaw(token: string, sheetName: string): Promise<{ headers: 
   return { headers, rows };
 }
 
+/** Reads only row 1 (headers) of a tab -- avoids downloading thousands of rows on append-only writes. */
+async function readHeaders(token: string, sheetName: string): Promise<string[]> {
+  const json = await sheetsFetch(token, `/values/${encodeURIComponent(sheetName)}!1:1?valueRenderOption=UNFORMATTED_VALUE`);
+  const values: unknown[][] = json.values || [];
+  return ((values[0] as unknown[]) || []).map((h) => String(h ?? "").trim());
+}
+
 /** Ported 1:1 from Db.gs appendRecord: unknown key is a hard error, missing key is left blank. */
 async function appendRow(token: string, sheetName: string, record: Record<string, unknown>): Promise<void> {
   return appendRows(token, sheetName, [record]);
@@ -112,7 +119,7 @@ async function appendRow(token: string, sheetName: string, record: Record<string
  */
 async function appendRows(token: string, sheetName: string, records: Record<string, unknown>[]): Promise<void> {
   if (!records.length) return;
-  const { headers } = await readTabRaw(token, sheetName);
+  const headers = await readHeaders(token, sheetName);
   for (const record of records) {
     for (const key of Object.keys(record)) {
       if (!headers.includes(key)) throw new Error(`SCHEMA_ERROR: '${sheetName}' has no column '${key}'. Columns are: ${headers.filter(Boolean).join(", ")}`);
@@ -142,7 +149,8 @@ async function setCellFormula(token: string, sheetName: string, a1: string, form
 
 // Dated record tabs stay oldest-first, so a backfilled entry lands on its real date
 // instead of at the bottom. Matches Db.gs sortTabByDate.
-const SORT_BY_DATE_TABS = new Set(["LEDGER", "PURCHASE_ORDERS", "REQUESTS", "OPENING_COUNTS", "OPERATIONS", "AUDIT", "SERVICE_RECORDS"]);
+// OPERATIONS and AUDIT are append-only with current timestamps, so sorting them on every write only wastes API calls.
+const SORT_BY_DATE_TABS = new Set(["LEDGER", "PURCHASE_ORDERS", "REQUESTS", "OPENING_COUNTS", "SERVICE_RECORDS"]);
 
 /** Sorts a tab's data rows by Date (or Timestamp on AUDIT), oldest first. sortRange only
  * reorders whole rows -- no cell is ever dropped or overwritten -- so it is safe after every append. */
@@ -163,17 +171,29 @@ async function sortTabByDate(token: string, sheetName: string, headers: string[]
   });
 }
 
-/** sheetId (gid) + current grid column count for a tab, read fresh every call -- ensureColumn only grows a grid, never shrinks it, so a stale cached columnCount is never trusted. */
+const cachedSheetGrids = new Map<string, { sheetId: number; columnCount: number }>();
+
+/** sheetId (gid) + current grid column count for a tab (cached per spreadsheet + tab, updated when ensureColumn grows it). */
 async function getSheetGrid(token: string, sheetName: string): Promise<{ sheetId: number; columnCount: number }> {
   const spreadsheetId = requireEnv("GOOGLE_SHEET_ID");
+  const cacheKey = `${spreadsheetId}:${sheetName}`;
+  const cached = cachedSheetGrids.get(cacheKey);
+  if (cached) return cached;
+
   const res = await fetch(`https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}?fields=sheets.properties`, {
     headers: { Authorization: `Bearer ${token}` }, cache: "no-store",
   });
   const json = await res.json();
   if (!res.ok) throw new Error(`SHEETS_API_ERROR: ${json.error?.message || res.status}`);
-  const sheet = (json.sheets || []).find((s: { properties: { title: string } }) => s.properties.title === sheetName);
-  if (!sheet) throw new Error(`SCHEMA_ERROR: No tab named '${sheetName}'.`);
-  return { sheetId: sheet.properties.sheetId, columnCount: sheet.properties.gridProperties.columnCount };
+  for (const s of (json.sheets || []) as Array<{ properties: { title: string; sheetId: number; gridProperties: { columnCount: number } } }>) {
+    cachedSheetGrids.set(`${spreadsheetId}:${s.properties.title}`, {
+      sheetId: s.properties.sheetId,
+      columnCount: s.properties.gridProperties.columnCount,
+    });
+  }
+  const hit = cachedSheetGrids.get(cacheKey);
+  if (!hit) throw new Error(`SCHEMA_ERROR: No tab named '${sheetName}'.`);
+  return hit;
 }
 
 /**
@@ -192,6 +212,7 @@ async function ensureColumn(token: string, sheetName: string, column: string): P
       method: "POST",
       body: JSON.stringify({ requests: [{ appendDimension: { sheetId: grid.sheetId, dimension: "COLUMNS", length: colIndex - grid.columnCount } }] }),
     });
+    grid.columnCount = colIndex;
   }
   await sheetsFetch(token, `/values/${encodeURIComponent(sheetName)}!${colLetter(colIndex)}1?valueInputOption=RAW`, {
     method: "PUT", body: JSON.stringify({ values: [[column]] }),
@@ -215,6 +236,33 @@ async function updateRow(token: string, sheetName: string, keyColumn: string, ke
     method: "PUT", body: JSON.stringify({ values: [merged] }),
   });
   return target.rowNumber;
+}
+
+/** Batch-updates multiple rows in a single read + values:batchUpdate call instead of N sequential reads & PUTs. */
+async function updateRowsBatch(
+  token: string,
+  sheetName: string,
+  keyColumn: string,
+  updates: Array<{ keyValue: string; changes: Record<string, unknown>; verify?: (fresh: Row) => void }>
+): Promise<void> {
+  if (!updates.length) return;
+  const { headers, rows } = await readTabRaw(token, sheetName);
+  const endCol = colLetter(headers.length);
+  const data = updates.map(({ keyValue, changes, verify }) => {
+    const target = rows.find((r) => String(r.data[keyColumn]).trim().toLowerCase() === String(keyValue).trim().toLowerCase());
+    if (!target) throw new Error("NOT_FOUND: Record not found.");
+    if (verify) verify(target.data);
+    for (const key of Object.keys(changes)) if (!headers.includes(key)) throw new Error(`SCHEMA_ERROR: Missing ${key}`);
+    const merged = headers.map((h) => (h in changes ? changes[h] : (target.data[h] ?? "")));
+    return {
+      range: `${sheetName}!A${target.rowNumber}:${endCol}${target.rowNumber}`,
+      values: [merged],
+    };
+  });
+  await sheetsFetch(token, "/values:batchUpdate", {
+    method: "POST",
+    body: JSON.stringify({ valueInputOption: "RAW", data }),
+  });
 }
 
 /** Deletes rows from a sheet by row number (1-indexed). Deletes in descending order so earlier row numbers stay valid. */
@@ -398,9 +446,9 @@ async function handleProductEditUnit(token: string, actor: string, ctx: Ctx, dat
   const checkStale = (fresh: Row) => {
     if (!expected) return;
     if (String(expected.productType) !== String(fresh.ProductType || "Consumable") ||
-        String(expected.purchaseUom) !== String(fresh.PurchaseUOM) ||
-        String(expected.issueUom) !== String(fresh.IssueUOM) ||
-        Number(expected.convFactor) !== (Number(fresh.ConvFactor) || 1)) {
+      String(expected.purchaseUom) !== String(fresh.PurchaseUOM) ||
+      String(expected.issueUom) !== String(fresh.IssueUOM) ||
+      Number(expected.convFactor) !== (Number(fresh.ConvFactor) || 1)) {
       throw new Error("STALE_ENTRY: This product changed after the form was loaded. Refresh and review the current product settings before saving.");
     }
   };
@@ -596,7 +644,6 @@ async function handleOrderEdit(token: string, actor: string, ctx: Ctx, data: Rec
       if (staleAgainst(expected, order.qty, order.vendorId, order.notes, order.date, order.unitPrice)) throw new Error("STALE_ENTRY: This order changed. Refresh before editing.");
       const removed = Boolean(line.removed) || Number(line.qty) === 0;
       if (removed) {
-        if (order.received > 0) throw new Error(`VALIDATION: Delete or correct the receipts before removing ${order.productName}.`);
         return { order, removed: true as const, expected };
       }
       const product = getProduct(ctx, order.productId);
@@ -628,34 +675,48 @@ async function handleOrderEdit(token: string, actor: string, ctx: Ctx, data: Rec
     const firstOrder = preparedEdits[0]?.order;
     const batchId = String(data.batchId || firstOrder?.orderId || "");
     const deliveryLocationId = String(data.deliveryLocationId || firstOrder?.deliveryLocationId || getConfig(ctx, "HeadOfficeLocationID", "LOC-01"));
-    for (const item of preparedEdits) {
-      if (item.removed) {
-        await handleOrderCancel(token, actor, ctx, { orderId: item.order.orderId, notes: `Deleted: ${reason}` });
-      } else {
-        const checkStale = (fresh: Row) => {
-          if (staleAgainst(item.expected, fresh.QtyOrdered, fresh.VendorID, fresh.Notes, serialToDate(fresh.Date).toISOString(), fresh.UnitPrice)) {
-            throw new Error("STALE_ENTRY: This order changed. Refresh before editing.");
+
+    await updateRowsBatch(
+      token,
+      "PURCHASE_ORDERS",
+      "OrderID",
+      preparedEdits.map((item) =>
+        item.removed
+          ? {
+            keyValue: String(item.order.orderId),
+            changes: { Status: "CANCELLED", Notes: `${item.order.notes || ""} | Deleted: ${reason}` },
+            verify: (fresh: Row) => { if (fresh.Status === "CANCELLED") throw new Error("VALIDATION: Order is not open."); },
           }
-        };
-        await updateRow(token, "PURCHASE_ORDERS", "OrderID", String(item.order.orderId), item.changes, checkStale);
-        await auditWrite(token, actor, "order.edit", String(item.order.orderId), { before: item.order, qty: item.changes.QtyOrdered, vendorId: vendor, date, reason });
-      }
-    }
-    const addedIds: string[] = [];
-    for (const add of preparedAdds) {
+          : {
+            keyValue: String(item.order.orderId),
+            changes: item.changes,
+            verify: (fresh: Row) => {
+              if (staleAgainst(item.expected, fresh.QtyOrdered, fresh.VendorID, fresh.Notes, serialToDate(fresh.Date).toISOString(), fresh.UnitPrice)) {
+                throw new Error("STALE_ENTRY: This order changed. Refresh before editing.");
+              }
+            },
+          }
+      )
+    );
+
+    const addedRows = preparedAdds.map((add) => {
       const id = nextId("PO");
-      await appendRow(token, "PURCHASE_ORDERS", {
+      return {
         OrderID: id, Date: dateSerial, ProductID: add.productId, VendorID: vendor, QtyOrdered: add.qty,
         UOM: add.product.PurchaseUOM || add.product.IssueUOM, RequestID: "", Status: "ORDERED", Actor: actor,
         Notes: add.notes, DeliveryLocationID: deliveryLocationId, UnitPrice: add.unitPrice, BatchID: batchId || id,
         ProductName: add.product.Name,
-      });
-      addedIds.push(id);
-    }
-    if (addedIds.length) {
-      await auditWrite(token, actor, "order.edit", batchId || addedIds[0], { addedOrderIds: addedIds, vendorId: vendor, date, reason });
-    }
-    return { orderIds: [...preparedEdits.filter((e) => !e.removed).map((e) => e.order.orderId), ...addedIds] };
+      };
+    });
+    if (addedRows.length) await appendRows(token, "PURCHASE_ORDERS", addedRows);
+
+    const addedIds = addedRows.map((r) => String(r.OrderID));
+    const editedIds = preparedEdits.filter((e) => !e.removed).map((e) => e.order.orderId);
+    const removedIds = preparedEdits.filter((e) => e.removed).map((e) => e.order.orderId);
+    await auditWrite(token, actor, "order.edit", String(batchId || addedIds[0] || editedIds[0] || ""), {
+      editedOrderIds: editedIds, removedOrderIds: removedIds, addedOrderIds: addedIds, vendorId: vendor, date, reason,
+    });
+    return { orderIds: [...editedIds, ...addedIds] };
   }
 
   const order = listPurchaseOrders(ctx).find((o) => o.orderId === data.orderId);
@@ -703,17 +764,23 @@ async function handleOrderDelete(token: string, actor: string, ctx: Ctx, data: R
     const targets = orderIds.map((id) => {
       const order = allOrders.find((o) => o.orderId === id);
       if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: This order is already deleted or cancelled.");
-      if (order.received > 0) throw new Error("VALIDATION: Delete or correct the receipts before deleting a received order.");
       return order;
     });
-    for (const order of targets) {
-      await handleOrderCancel(token, actor, ctx, { orderId: order.orderId, notes: `Deleted: ${reason}` });
-    }
+    await updateRowsBatch(
+      token,
+      "PURCHASE_ORDERS",
+      "OrderID",
+      targets.map((order) => ({
+        keyValue: String(order.orderId),
+        changes: { Status: "CANCELLED", Notes: `${order.notes || ""} | Deleted: ${reason}` },
+        verify: (fresh: Row) => { if (fresh.Status === "CANCELLED") throw new Error("VALIDATION: Order is not open."); },
+      }))
+    );
+    await auditWrite(token, actor, "order.cancel", String(targets[0].orderId), { orderIds, notes: `Deleted: ${reason}` });
     return { status: "CANCELLED", orderIds };
   }
   const order = listPurchaseOrders(ctx).find((o) => o.orderId === data.orderId);
   if (!order || order.status === "CANCELLED") throw new Error("VALIDATION: This order is already deleted or cancelled.");
-  if (order.received > 0) throw new Error("VALIDATION: Delete or correct the receipts before deleting a received order.");
   return handleOrderCancel(token, actor, ctx, { orderId: data.orderId, notes: `Deleted: ${reason}` });
 }
 
@@ -880,12 +947,22 @@ async function handleReceiptChange(token: string, actor: string, ctx: Ctx, data:
     return line && Number(line.qty) === 0;
   });
 
-  for (const row of (deleting ? selected : voidRows)) {
-    const suffix = ` | ${deleting ? "Deleted" : "Replaced"} by ${actor}: ${reason}`;
-    await updateRow(token, "LEDGER", "TxnID", String(row.TxnID), { Status: "VOID", Notes: `${String(row.Notes || "")}${suffix}` }, (fresh) => {
-      if (String(fresh.Status) === "VOID") throw new Error("STALE_ENTRY: This receipt changed or was deleted. Refresh history.");
-    });
-  }
+  const toVoid = deleting ? selected : voidRows;
+  await updateRowsBatch(
+    token,
+    "LEDGER",
+    "TxnID",
+    toVoid.map((row) => {
+      const suffix = ` | ${deleting ? "Deleted" : "Replaced"} by ${actor}: ${reason}`;
+      return {
+        keyValue: String(row.TxnID),
+        changes: { Status: "VOID", Notes: `${String(row.Notes || "")}${suffix}` },
+        verify: (fresh: Row) => {
+          if (String(fresh.Status) === "VOID") throw new Error("STALE_ENTRY: This receipt changed or was deleted. Refresh history.");
+        },
+      };
+    })
+  );
 
   // Removed products vanish completely from the sheet and from history
   if (!deleting && removedRows.length > 0) {
@@ -1330,7 +1407,7 @@ async function handleStockAdjustment(token: string, actor: string, ctx: Ctx, dat
     Actor: actor, Status: "POSTED",
     Notes: kind === "DISTRIBUTION" ? `Given to: ${recipientName}${data.notes ? ` | ${data.notes}` : ""}`
       : kind === "VENDOR_RETURN" ? `Returned against ${data.sourceTxnId}${data.notes ? ` | ${data.notes}` : ""}`
-      : data.notes,
+        : data.notes,
     ProductName: product.Name,
   };
   if (kind === "DISTRIBUTION") {
@@ -1709,8 +1786,7 @@ export async function writeDirect(action: DirectWriteAction, actor: string, data
   const roles = WRITE_ROLES[action];
   if (!roles) throw new Error("DIRECT_WRITE_UNAVAILABLE: Action not yet ported.");
 
-  const token = await getWriteAccessToken();
-  const ctx = await loadContext();
+  const [token, ctx] = await Promise.all([getWriteAccessToken(), loadContext()]);
   const user = getUser(ctx, actor);
   if (!user || !isTruthy(user.Active)) throw new Error("FORBIDDEN: Your account could not be found or is inactive.");
   if (!roles.includes(appRole(user.Role))) throw new Error("FORBIDDEN: This action is not available to your role.");

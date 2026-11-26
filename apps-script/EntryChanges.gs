@@ -20,7 +20,6 @@ function processOrderEdit(payload) {
       if (!line.expected || Number(line.expected.qty) !== order.qty || line.expected.vendorId !== order.vendorId || String(line.expected.notes || '') !== String(order.notes || '') || new Date(line.expected.date).getTime() !== new Date(order.date).getTime() || (line.expected.unitPrice !== undefined && Number(line.expected.unitPrice || 0) !== Number(order.unitPrice || 0))) throw new Error('STALE_ENTRY: This order changed. Refresh before editing.');
       var removed=Boolean(line.removed) || Number(line.qty) === 0;
       if (removed) {
-        if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before removing '+order.productName+'.');
         return {order:order,removed:true};
       }
       var product=getProduct(order.productId), qty=positiveQuantity(line.qty,product,false);
@@ -107,7 +106,6 @@ function processOrderDelete(payload) {
     var targets=req.orderIds.map(function(id) {
       var order=allOrders.find(function(o){return o.orderId === id;});
       if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: This order is already deleted or cancelled.');
-      if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before deleting a received order.');
       return order;
     });
     targets.forEach(function(order) {
@@ -117,7 +115,6 @@ function processOrderDelete(payload) {
   }
   var order=listPurchaseOrders().find(function(o){return o.orderId === req.orderId;});
   if (!order || order.status === 'CANCELLED') throw new Error('VALIDATION: This order is already deleted or cancelled.');
-  if (order.received > 0) throw new Error('VALIDATION: Delete or correct the receipts before deleting a received order.');
   return processOrderCancel({actor:payload.actor,data:{orderId:req.orderId,notes:'Deleted: '+reason}});
 }
 
