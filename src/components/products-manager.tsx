@@ -1,10 +1,10 @@
 "use client";
-import { useState, useEffect, type FormEvent } from 'react';
+import { useState, useEffect } from 'react';
 import { Loader2, Search, Plus, Archive, RotateCcw, PackageSearch } from 'lucide-react';
 import { AppShell, PageContainer, PageHeader } from '@/components/app-shell';
 import { Panel, PanelHeader, TextInput, Select, StatusBanner } from '@/components/ui/field';
 import { Button } from '@/components/ui/button';
-import { NewProductForm, PURCHASE_UNITS, STOCK_UNITS } from '@/components/new-product-form';
+import { NewProductForm } from '@/components/new-product-form';
 import { postAction } from '@/lib/api-client';
 import type { Catalogue, Product } from '@/lib/catalogue';
 import { EMPTY_CATALOGUE } from '@/lib/catalogue';
@@ -87,11 +87,10 @@ function ProductRow({
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-medium text-foreground">{product.name}</span>
-          <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
-            product.productType === 'Retail' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'
+          <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${product.productType === 'Retail' ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400'
             : product.productType === 'Both' ? 'bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400'
-            : 'bg-brand-subtle text-brand'
-          }`}>
+              : 'bg-brand-subtle text-brand'
+            }`}>
             {product.productType}
           </span>
           {!isActive && (
@@ -140,13 +139,13 @@ export function ProductsManager() {
     setLoading(false);
   };
 
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { const t = setTimeout(() => void load(), 0); return () => clearTimeout(t); }, []);
 
   const filtered = catalogue.products.filter(p => {
     const matchStatus =
       filterStatus === 'all' ? true
-      : filterStatus === 'archived' ? p.active === false
-      : p.active !== false;
+        : filterStatus === 'archived' ? p.active === false
+          : p.active !== false;
     const matchQuery = !query.trim() || norm(p.name).includes(norm(query));
     return matchStatus && matchQuery;
   });
@@ -227,7 +226,7 @@ export function ProductsManager() {
             <NewProductForm
               catalogue={catalogue}
               onCreated={() => { void load(); setShowAddForm(false); }}
-              onPrintLabel={() => {}}
+              onPrintLabel={() => { }}
             />
           </div>
         )}
@@ -238,8 +237,8 @@ export function ProductsManager() {
             title={`${filtered.length} product${filtered.length !== 1 ? 's' : ''}`}
             description={
               filterStatus === 'active' ? 'Showing active products'
-              : filterStatus === 'archived' ? 'Showing archived products'
-              : 'Showing all products'
+                : filterStatus === 'archived' ? 'Showing archived products'
+                  : 'Showing all products'
             }
           />
           {loading ? (
