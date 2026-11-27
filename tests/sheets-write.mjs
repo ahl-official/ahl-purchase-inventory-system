@@ -11,6 +11,8 @@ import crypto from 'node:crypto';
 import ts from 'typescript';
 import { createRequire } from 'node:module';
 
+process.env.AHL_DISABLE_STATIC_CACHE = '1';
+
 const require = createRequire(import.meta.url);
 
 function compile(relPath) {

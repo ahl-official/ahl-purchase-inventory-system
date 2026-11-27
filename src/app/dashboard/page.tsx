@@ -15,7 +15,7 @@ import {
 } from "@/components/ui/table";
 import { postAction } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
-import { norm, useCatalogue } from '@/lib/catalogue';
+import { norm } from '@/lib/catalogue';
 import { downloadCsv } from '@/lib/csv';
 
 interface StockRow {
@@ -86,6 +86,8 @@ interface DashboardData {
   openRequests: OpenRequestRow[];
   recentActivity: ActivityRow[];
   vendorRates: VendorRateRow[];
+  categories?: { id: string; name: string; unit: string; dot: string }[];
+  people?: { id: string; name: string; role: string; locationId: string }[];
 }
 
 function fmtDate(value: string) {
@@ -107,8 +109,9 @@ const STATUS_TONE: Record<string, string> = {
 };
 
 export default function DashboardPage() {
-  const { categories: categoryList, people: peopleList } = useCatalogue();
   const [data, setData] = useState<DashboardData | null>(null);
+  const categoryList = useMemo(() => data?.categories ?? [], [data?.categories]);
+  const peopleList = useMemo(() => data?.people ?? [], [data?.people]);
   const [dataSource, setDataSource] = useState<"demo" | "live">("demo");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<{ title: string; text: string } | null>(null);

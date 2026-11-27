@@ -111,7 +111,86 @@ export function OperationsHub({ office }: { office: boolean }) {
   useEffect(() => { const t = setTimeout(() => void load(), 0); return () => clearTimeout(t); }, [load]);
   useEffect(() => { const sync = () => setOnline(navigator.onLine); sync(); window.addEventListener('online', sync); window.addEventListener('offline', sync); return () => { window.removeEventListener('online', sync); window.removeEventListener('offline', sync); }; }, []);
   const perform = async (action: AppsScriptAction, values: object, after?: () => Promise<{ ok: boolean; message?: string }>) => {
-    if (busy || !online) return false; setBusy(true); setNotice(''); setError(''); const r = await postAction<{ newBalance?: number }>(action, values); let warn = ''; if (r.ok && after) { const w = await after(); if (!w.ok) warn = ' Note: ' + (w.message || 'A follow-up update failed.'); } setBusy(false); if (!r.ok) { setError(r.message); return false; } const body = values as { productId?: string; fromLocationId?: string }; if (action === 'stock.issue' && body.productId && body.fromLocationId && typeof r.data?.newBalance === 'number') { const productId = body.productId, locationId = body.fromLocationId, newBalance = r.data.newBalance; setData(prev => !prev ? prev : { ...prev, dashboard: { ...prev.dashboard, stock: prev.dashboard.stock.map(s => s.productId !== productId ? s : { ...s, locationBalances: { ...s.locationBalances, [locationId]: newBalance }, ...(locationId === prev.catalogue.headOfficeLocationId ? { headOfficeAvailable: newBalance } : {}) }) } }); }
+    if (busy || !online) return false; setBusy(true); setNotice(''); setError(''); const r = await postAction<{ newBalance?: number; receiptId?: string; txnIds?: string[]; orderIds?: string[] }>(action, values); let warn = ''; if (r.ok && after) { const w = await after(); if (!w.ok) warn = ' Note: ' + (w.message || 'A follow-up update failed.'); } setBusy(false); if (!r.ok) { setError(r.message); return false; }
+    const body = values as Record<string, unknown>;
+    if (action === 'stock.issue' && body.productId && body.fromLocationId && typeof r.data?.newBalance === 'number') {
+      const productId = body.productId as string, locationId = body.fromLocationId as string, newBalance = r.data.newBalance;
+      setData(prev => !prev ? prev : { ...prev, dashboard: { ...prev.dashboard, stock: prev.dashboard.stock.map(s => s.productId !== productId ? s : { ...s, locationBalances: { ...s.locationBalances, [locationId]: newBalance }, ...(locationId === prev.catalogue.headOfficeLocationId ? { headOfficeAvailable: newBalance } : {}) }) } });
+    } else if (action === 'order.delete') {
+      const delIds = new Set(Array.isArray(body.orderIds) ? (body.orderIds as string[]) : body.orderId ? [String(body.orderId)] : []);
+      if (delIds.size) setData(prev => !prev ? prev : { ...prev, orders: prev.orders.map(o => delIds.has(o.orderId) ? { ...o, status: 'CANCELLED' } : o) });
+    } else if (action === 'order.cancel' && body.orderId) {
+      setData(prev => !prev ? prev : { ...prev, orders: prev.orders.map(o => o.orderId === body.orderId ? { ...o, status: 'CANCELLED' } : o) });
+    } else if (action === 'order.discardDraft' && body.batchId) {
+      setData(prev => !prev ? prev : { ...prev, orders: prev.orders.map(o => (o.batchId || o.orderId) === body.batchId ? { ...o, status: 'CANCELLED' } : o) });
+    } else if (action === 'order.edit' && Array.isArray(body.lines)) {
+      const lineEdits = body.lines as Array<{ orderId: string; qty: number; unitPrice?: string | number; notes?: string; removed?: boolean }>;
+      const added = (Array.isArray(body.addedLines) ? body.addedLines : []) as Array<{ productId: string; qty: number; unitPrice?: string | number; notes?: string }>;
+      const byId = new Map(lineEdits.map(l => [l.orderId, l]));
+      setData(prev => {
+        if (!prev) return prev;
+        const editedIds = lineEdits.filter(l => !l.removed && l.qty > 0).map(l => l.orderId);
+        const newOrderIds = (r.data?.orderIds || []).slice(editedIds.length);
+        const updated = prev.orders.map(o => {
+          const ed = byId.get(o.orderId);
+          if (!ed) return o;
+          if (ed.removed || ed.qty === 0) return { ...o, status: 'CANCELLED' };
+          const unitPrice = ed.unitPrice === '' || ed.unitPrice == null ? null : Number(ed.unitPrice);
+          return { ...o, vendorId: String(body.vendorId || o.vendorId), date: String(body.date || o.date), qty: ed.qty, remaining: Math.max(0, ed.qty - o.received), unitPrice, notes: ed.notes ?? o.notes };
+        });
+        const extra: Order[] = added.map((a, i) => {
+          const p = prev.catalogue.products.find(x => x.id === a.productId);
+          return {
+            orderId: newOrderIds[i] || `PO-NEW-${i}`, date: String(body.date || new Date().toISOString()), productId: a.productId, productName: p?.name || a.productId,
+            vendorId: String(body.vendorId || ''), qty: a.qty, received: 0, remaining: a.qty, uom: p?.purchaseUom || p?.uom || 'PCS', status: 'ORDERED',
+            deliveryLocationId: String(body.deliveryLocationId || prev.catalogue.headOfficeLocationId), notes: a.notes || '', unitPrice: a.unitPrice === '' || a.unitPrice == null ? null : Number(a.unitPrice),
+            batchId: String(body.batchId || ''),
+          };
+        });
+        return { ...prev, orders: [...updated, ...extra] };
+      });
+    } else if (action === 'receipt.delete' && Array.isArray(body.txnIds)) {
+      const delSet = new Set(body.txnIds as string[]);
+      setData(prev => !prev ? prev : { ...prev, history: prev.history.map(h => delSet.has(h.txnId) ? { ...h, status: 'VOID' } : h) });
+    } else if (action === 'receipt.edit' && Array.isArray(body.txnIds) && Array.isArray(body.lines)) {
+      const origIds = new Set(body.txnIds as string[]);
+      const lineEdits = body.lines as Array<{ txnId: string; qty: number; amount?: number | ''; gstAmount?: number | '' }>;
+      const added = (Array.isArray(body.addedLines) ? body.addedLines : []) as Array<{ productId: string; qty: number; amount?: number; gstAmount?: number }>;
+      const editMap = new Map(lineEdits.map(l => [l.txnId, l]));
+      setData(prev => {
+        if (!prev) return prev;
+        const firstOrig = prev.history.find(h => origIds.has(h.txnId));
+        const keptCount = lineEdits.filter(l => l.qty > 0).length;
+        const newIds = r.data?.txnIds || [];
+        const newReceiptId = r.data?.receiptId || `RCPT-${Date.now()}`;
+        const nextDate = body.date ? `${String(body.date)}T06:30:00.000Z` : (firstOrig?.date || new Date().toISOString());
+        const replacements: History[] = [];
+        let idIdx = 0;
+        const mapped = prev.history.flatMap(h => {
+          if (!origIds.has(h.txnId)) return [h];
+          const ed = editMap.get(h.txnId);
+          if (!ed || ed.qty === 0) return []; // vanished
+          replacements.push({
+            ...h, txnId: newIds[idIdx++] || `${h.txnId}-EDIT`, receiptId: newReceiptId, date: nextDate, vendorId: String(body.vendorId || h.vendorId || ''),
+            invoiceNo: String(body.invoiceNo ?? h.invoiceNo ?? ''), qty: ed.qty, amount: ed.amount === '' || ed.amount == null ? null : Number(ed.amount),
+            gstAmount: ed.gstAmount === '' || ed.gstAmount == null ? null : Number(ed.gstAmount), status: 'RECEIVED',
+          });
+          return [{ ...h, status: 'VOID' }];
+        });
+        added.forEach((a, i) => {
+          const p = prev.catalogue.products.find(x => x.id === a.productId);
+          replacements.push({
+            txnId: newIds[keptCount + i] || `TXN-ADD-${i}`, receiptId: newReceiptId, date: nextDate, productId: a.productId, qty: a.qty,
+            uom: p?.purchaseUom || p?.uom || 'PCS', type: 'RECEIPT', locationId: firstOrig?.locationId || prev.catalogue.headOfficeLocationId,
+            personId: '', status: 'RECEIVED', notes: String(body.notes || ''), vendorId: String(body.vendorId || firstOrig?.vendorId || ''),
+            invoiceNo: String(body.invoiceNo ?? firstOrig?.invoiceNo ?? ''), amount: a.amount ?? null, gstAmount: a.gstAmount ?? null,
+          });
+        });
+        return { ...prev, history: [...replacements, ...mapped] };
+      });
+    } else if ((action === 'handover.cancel' || action === 'stock.confirmHandover') && body.handoverId) {
+      setData(prev => !prev ? prev : { ...prev, dashboard: { ...prev.dashboard, pendingHandovers: prev.dashboard.pendingHandovers.filter(h => h.handoverId !== body.handoverId) } });
+    }
     // Every action unlocks the next task immediately instead of waiting for the full reload --
     // reads are fast now (the direct Sheets path), so the background refresh below catches up
     // within about a second regardless of which action this was.

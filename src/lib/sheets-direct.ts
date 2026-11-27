@@ -51,7 +51,23 @@ async function getAccessToken(): Promise<string> {
 
 // ---------------------------------------------------------------- sheet I/O
 
+const STATIC_TABS = ["PRODUCTS", "PEOPLE", "LISTS", "SERVICE_RECIPES"] as const;
+const DYNAMIC_TABS = ["LEDGER", "PURCHASE_ORDERS", "REQUESTS", "OPENING_COUNTS"] as const;
 const TABS = ["PRODUCTS", "PEOPLE", "LISTS", "LEDGER", "PURCHASE_ORDERS", "REQUESTS", "OPENING_COUNTS", "SERVICE_RECIPES"] as const;
+const STATIC_CACHE_TTL_MS = 60_000;
+
+let staticCache: {
+  sheetId: string;
+  expiresAt: number;
+  products: Row[];
+  people: Row[];
+  lists: Row[];
+  serviceRecipes: Row[];
+} | null = null;
+
+export function invalidateStaticCache(): void {
+  staticCache = null;
+}
 
 function parseTable(values: unknown[][]): Row[] {
   if (!values.length) return [];
@@ -63,11 +79,14 @@ function parseTable(values: unknown[][]): Row[] {
   });
 }
 
-export async function loadContext(): Promise<Ctx> {
+export async function loadContext(opts?: { fresh?: boolean }): Promise<Ctx> {
   const sheetId = requireEnv("GOOGLE_SHEET_ID");
   const token = await getAccessToken();
+  const useStaticCache = !opts?.fresh && !process.env.AHL_DISABLE_STATIC_CACHE && staticCache && staticCache.sheetId === sheetId && staticCache.expiresAt > Date.now();
+  const tabsToFetch = useStaticCache ? DYNAMIC_TABS : TABS;
+
   const url = new URL(`https://sheets.googleapis.com/v4/spreadsheets/${sheetId}/values:batchGet`);
-  TABS.forEach((t) => url.searchParams.append("ranges", `${t}!A1:AZ20000`));
+  tabsToFetch.forEach((t) => url.searchParams.append("ranges", `${t}!A1:AZ20000`));
   url.searchParams.set("valueRenderOption", "UNFORMATTED_VALUE");
   url.searchParams.set("dateTimeRenderOption", "SERIAL_NUMBER");
 
@@ -76,7 +95,33 @@ export async function loadContext(): Promise<Ctx> {
   if (!res.ok) throw new Error(`DIRECT_READ_UNAVAILABLE: Sheets API error: ${json.error?.message || res.status}`);
 
   const byTab: Record<string, Row[]> = {};
-  TABS.forEach((t, i) => { byTab[t] = parseTable(json.valueRanges[i]?.values || []); });
+  tabsToFetch.forEach((t, i) => { byTab[t] = parseTable(json.valueRanges[i]?.values || []); });
+
+  if (useStaticCache && staticCache) {
+    return {
+      products: staticCache.products,
+      people: staticCache.people,
+      lists: staticCache.lists,
+      serviceRecipes: staticCache.serviceRecipes,
+      ledger: byTab.LEDGER,
+      purchaseOrders: byTab.PURCHASE_ORDERS,
+      requests: byTab.REQUESTS,
+      openingCounts: byTab.OPENING_COUNTS,
+      configCache: null,
+    };
+  }
+
+  if (!process.env.AHL_DISABLE_STATIC_CACHE && STATIC_TABS.every((t) => t in byTab)) {
+    staticCache = {
+      sheetId,
+      expiresAt: Date.now() + STATIC_CACHE_TTL_MS,
+      products: byTab.PRODUCTS,
+      people: byTab.PEOPLE,
+      lists: byTab.LISTS,
+      serviceRecipes: byTab.SERVICE_RECIPES,
+    };
+  }
+
   return {
     products: byTab.PRODUCTS, people: byTab.PEOPLE, lists: byTab.LISTS, ledger: byTab.LEDGER,
     purchaseOrders: byTab.PURCHASE_ORDERS, requests: byTab.REQUESTS, openingCounts: byTab.OPENING_COUNTS,
@@ -327,7 +372,16 @@ function getDashboard(ctx: Ctx, actor: string) {
     }
   }
 
-  return { stock, pendingHandovers: listPendingHandovers(ctx, actor), openRequests, recentActivity, vendorRates };
+  const cat = getCatalogue(ctx);
+  return {
+    stock,
+    pendingHandovers: listPendingHandovers(ctx, actor),
+    openRequests,
+    recentActivity,
+    vendorRates,
+    categories: cat.categories,
+    people: cat.people,
+  };
 }
 
 /** Groups the SERVICE_RECIPES tab's flat rows (one row per ingredient) into one entry per

@@ -23,14 +23,17 @@
  *
  * SERVER ONLY. GOOGLE_SERVICE_ACCOUNT_KEY must never reach the client.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createSign, randomUUID } from "node:crypto";
 import {
-  requireEnv, loadContext, isTruthy, appRole, getUser, getProduct, getConfig, getConfigNumber,
+  requireEnv, loadContext, invalidateStaticCache, isTruthy, appRole, getUser, getProduct, getConfig, getConfigNumber,
   findRecord, listPurchaseOrders, serialToDate, serialToIso, openingLocationForActor, actorLocation,
   computeBalanceFromRows, computePendingHandoverOutFromRows,
   type Ctx, type Row,
 } from "./sheets-direct";
 import { historyKey, type MovementHistory } from "./movement-history";
+
+const deferredAudits = new AsyncLocalStorage<Promise<void>[]>();
 
 // ---------------------------------------------------------------- auth (write scope, own cache)
 
@@ -107,8 +110,22 @@ async function readHeaders(token: string, sheetName: string): Promise<string[]> 
 }
 
 /** Ported 1:1 from Db.gs appendRecord: unknown key is a hard error, missing key is left blank. */
-async function appendRow(token: string, sheetName: string, record: Record<string, unknown>): Promise<void> {
-  return appendRows(token, sheetName, [record]);
+async function appendRow(token: string, sheetName: string, record: Record<string, unknown>, opts?: { skipSort?: boolean }): Promise<string | undefined> {
+  return appendRows(token, sheetName, [record], opts);
+}
+
+/** True when every new record's Date is >= the last existing row's Date (so sortRange can be skipped). */
+function isChronological(existingRows: Row[], records: Record<string, unknown>[]): boolean {
+  if (!existingRows.length || !records.length) return true;
+  const lastDate = Number(existingRows[existingRows.length - 1]?.Date);
+  if (!isFinite(lastDate)) return false;
+  let prev = lastDate;
+  for (const r of records) {
+    const d = Number(r.Date);
+    if (!isFinite(d) || d < prev - 0.0001) return false;
+    prev = d;
+  }
+  return true;
 }
 
 /**
@@ -117,8 +134,8 @@ async function appendRow(token: string, sheetName: string, record: Record<string
  * handover with several product lines used to pay for that whole cycle once per line; this is
  * the difference between a multi-second save and a near-instant one as the line count grows.
  */
-async function appendRows(token: string, sheetName: string, records: Record<string, unknown>[]): Promise<void> {
-  if (!records.length) return;
+async function appendRows(token: string, sheetName: string, records: Record<string, unknown>[], opts?: { skipSort?: boolean }): Promise<string | undefined> {
+  if (!records.length) return undefined;
   const headers = await readHeaders(token, sheetName);
   for (const record of records) {
     for (const key of Object.keys(record)) {
@@ -126,10 +143,11 @@ async function appendRows(token: string, sheetName: string, records: Record<stri
     }
   }
   const values = records.map((record) => headers.map((h) => (h && h in record ? (record[h] ?? "") : "")));
-  await sheetsFetch(token, `/values/${encodeURIComponent(sheetName)}!A1:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {
+  const json = await sheetsFetch(token, `/values/${encodeURIComponent(sheetName)}!A1:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {
     method: "POST", body: JSON.stringify({ values }),
   });
-  if (SORT_BY_DATE_TABS.has(sheetName)) await sortTabByDate(token, sheetName, headers);
+  if (SORT_BY_DATE_TABS.has(sheetName) && !opts?.skipSort) await sortTabByDate(token, sheetName, headers);
+  return json?.updates?.updatedRange as string | undefined;
 }
 
 /** PRODUCTS' "Unit Price (Rs)" column, mirrored from Views.gs's productUnitPriceFormula --
@@ -293,38 +311,73 @@ function nextId(prefix: string): string {
 
 /** Ported 1:1 from Validation.gs audit: never throws -- a failed audit must not fail the write. */
 async function auditWrite(token: string, actor: string, action: string, ref: string, detail: unknown, result = "SUCCESS"): Promise<void> {
-  try {
-    await appendRow(token, "AUDIT", {
-      AuditID: nextId("AUD"), Timestamp: dateToSerial(new Date()), Actor: actor || "unknown",
-      Action: action || "unknown", Ref: ref || "",
-      Detail: typeof detail === "string" ? detail : JSON.stringify(detail || {}), Result: result,
-    });
-  } catch (err) {
-    console.error("Could not write audit row:", err);
-  }
+  const run = async () => {
+    try {
+      await appendRow(token, "AUDIT", {
+        AuditID: nextId("AUD"), Timestamp: dateToSerial(new Date()), Actor: actor || "unknown",
+        Action: action || "unknown", Ref: ref || "",
+        Detail: typeof detail === "string" ? detail : JSON.stringify(detail || {}), Result: result,
+      });
+    } catch (err) {
+      console.error("Could not write audit row:", err);
+    }
+  };
+  const queue = deferredAudits.getStore();
+  if (queue) { queue.push(run()); return; }
+  await run();
 }
 
 // ---------------------------------------------------------------- idempotency (OPERATIONS), ported 1:1 from Code.gs
 
-async function beginOperation(token: string, operationId: string, actor: string, action: string): Promise<{ cached?: unknown }> {
+interface OperationHandle { cached?: unknown; rowNumber?: number; headers?: string[]; }
+
+async function beginOperation(token: string, operationId: string, actor: string, action: string): Promise<OperationHandle> {
   if (!operationId || !/^[a-zA-Z0-9-]{16,80}$/.test(operationId)) throw new Error("VALIDATION: Refresh the application before submitting.");
-  const { rows } = await readTabRaw(token, "OPERATIONS");
+  const { headers, rows } = await readTabRaw(token, "OPERATIONS");
   const prior = rows.find((r) => String(r.data.OperationID) === operationId);
   if (prior) {
     if (prior.data.Actor !== actor || prior.data.Action !== action) throw new Error("FORBIDDEN: Invalid operation reference.");
     if (prior.data.Status === "COMPLETED") return { cached: JSON.parse(String(prior.data.Result || "{}")) };
     if (prior.data.Status === "STARTED") throw new Error("OUTCOME_UNKNOWN: This submission was already started. Refresh and ask management to check it before making another submission.");
     await updateRow(token, "OPERATIONS", "OperationID", operationId, { Status: "STARTED", Result: "" });
-  } else {
-    await appendRow(token, "OPERATIONS", { OperationID: operationId, Date: dateToSerial(new Date()), Actor: actor, Action: action, Status: "STARTED", Result: "" });
+    return { rowNumber: prior.rowNumber, headers };
   }
-  return {};
+  const record: Record<string, unknown> = { OperationID: operationId, Date: dateToSerial(new Date()), Actor: actor, Action: action, Status: "STARTED", Result: "" };
+  for (const key of Object.keys(record)) {
+    if (!headers.includes(key)) throw new Error(`SCHEMA_ERROR: 'OPERATIONS' has no column '${key}'. Columns are: ${headers.filter(Boolean).join(", ")}`);
+  }
+  const values = [headers.map((h) => (h && h in record ? (record[h] ?? "") : ""))];
+  const json = await sheetsFetch(token, `/values/OPERATIONS!A1:append?valueInputOption=RAW&insertDataOption=INSERT_ROWS`, {
+    method: "POST", body: JSON.stringify({ values }),
+  });
+  const m = String(json?.updates?.updatedRange || "").match(/![A-Z]+(\d+):/);
+  return { rowNumber: m ? Number(m[1]) : undefined, headers };
 }
-async function completeOperation(token: string, operationId: string, result: unknown): Promise<void> {
-  await updateRow(token, "OPERATIONS", "OperationID", operationId, { Status: "COMPLETED", Result: JSON.stringify(result) });
+
+async function writeOperationState(token: string, operationId: string, handle: OperationHandle, status: "COMPLETED" | "FAILED", payload: unknown): Promise<void> {
+  const resultStr = JSON.stringify(payload);
+  if (handle.rowNumber && handle.headers && handle.headers.includes("Status") && handle.headers.includes("Result")) {
+    const endCol = colLetter(handle.headers.length);
+    const changes: Record<string, unknown> = { Status: status, Result: resultStr };
+    // Read just that single row to preserve Date/Actor/Action without scanning the full OPERATIONS tab.
+    const existing = await sheetsFetch(token, `/values/OPERATIONS!A${handle.rowNumber}:${endCol}${handle.rowNumber}?valueRenderOption=UNFORMATTED_VALUE`);
+    const rowArr: unknown[] = existing?.values?.[0] || [];
+    if (String(rowArr[handle.headers.indexOf("OperationID")] ?? "") === operationId) {
+      const merged = handle.headers.map((h, i) => (h in changes ? changes[h] : (rowArr[i] ?? "")));
+      await sheetsFetch(token, `/values/OPERATIONS!A${handle.rowNumber}:${endCol}${handle.rowNumber}?valueInputOption=RAW`, {
+        method: "PUT", body: JSON.stringify({ values: [merged] }),
+      });
+      return;
+    }
+  }
+  await updateRow(token, "OPERATIONS", "OperationID", operationId, { Status: status, Result: resultStr });
 }
-async function failOperation(token: string, operationId: string, error: { error: string; message: string }): Promise<void> {
-  try { await updateRow(token, "OPERATIONS", "OperationID", operationId, { Status: "FAILED", Result: JSON.stringify(error) }); } catch { /* best effort, matches Code.gs */ }
+
+async function completeOperation(token: string, operationId: string, result: unknown, handle: OperationHandle): Promise<void> {
+  await writeOperationState(token, operationId, handle, "COMPLETED", result);
+}
+async function failOperation(token: string, operationId: string, error: { error: string; message: string }, handle: OperationHandle): Promise<void> {
+  try { await writeOperationState(token, operationId, handle, "FAILED", error); } catch { /* best effort, matches Code.gs */ }
 }
 
 // ---------------------------------------------------------------- ported handlers
@@ -599,11 +652,18 @@ async function handleOrderDiscardDraft(token: string, actor: string, ctx: Ctx, d
   const rows = ctx.purchaseOrders.filter((r) => String(r.BatchID || r.OrderID) === batchId);
   if (!rows.length) throw new Error("NOT_FOUND: Draft not found.");
   if (rows.some((r) => String(r.Status) !== "DRAFT")) throw new Error("VALIDATION: Only a draft order can be discarded.");
-  for (const row of rows) {
-    await updateRow(token, "PURCHASE_ORDERS", "OrderID", String(row.OrderID), { Status: "CANCELLED" }, (fresh) => {
-      if (String(fresh.Status) !== "DRAFT") throw new Error("STALE_ENTRY: This draft changed. Refresh and try again.");
-    });
-  }
+  await updateRowsBatch(
+    token,
+    "PURCHASE_ORDERS",
+    "OrderID",
+    rows.map((row) => ({
+      keyValue: String(row.OrderID),
+      changes: { Status: "CANCELLED" },
+      verify: (fresh) => {
+        if (String(fresh.Status) !== "DRAFT") throw new Error("STALE_ENTRY: This draft changed. Refresh and try again.");
+      },
+    }))
+  );
   await auditWrite(token, actor, "order.discardDraft", batchId, { count: rows.length });
   return { batchId, count: rows.length };
 }
@@ -708,7 +768,7 @@ async function handleOrderEdit(token: string, actor: string, ctx: Ctx, data: Rec
         ProductName: add.product.Name,
       };
     });
-    if (addedRows.length) await appendRows(token, "PURCHASE_ORDERS", addedRows);
+    if (addedRows.length) await appendRows(token, "PURCHASE_ORDERS", addedRows, { skipSort: isChronological(ctx.purchaseOrders, addedRows) });
 
     const addedIds = addedRows.map((r) => String(r.OrderID));
     const editedIds = preparedEdits.filter((e) => !e.removed).map((e) => e.order.orderId);
@@ -936,7 +996,7 @@ async function handleReceiptChange(token: string, actor: string, ctx: Ctx, data:
   }
 
   // Replacements first, voids last (see function doc) -- a mid-sequence failure over-counts stock, never under-counts it.
-  await appendRows(token, "LEDGER", replacements);
+  await appendRows(token, "LEDGER", replacements, { skipSort: isChronological(ctx.ledger, replacements) });
 
   const voidRows = selected.filter((r) => {
     const line = lines ? lines.find((l) => l.txnId === r.TxnID) : null;
@@ -1516,8 +1576,14 @@ async function handleStockHandoverLines(token: string, actor: string, ctx: Ctx, 
     ids.push(handoverId);
   }
   await appendRows(token, "LEDGER", handoverLedgerRows);
-  for (const line of prepared) {
-    if (line.requestId) await updateRow(token, "REQUESTS", "RequestID", line.requestId, { Status: "SUPPLIED" });
+  const requestIdsToSupply = [...new Set(prepared.map((l) => l.requestId).filter(Boolean))];
+  if (requestIdsToSupply.length) {
+    await updateRowsBatch(
+      token,
+      "REQUESTS",
+      "RequestID",
+      requestIdsToSupply.map((reqId) => ({ keyValue: reqId, changes: { Status: "SUPPLIED" } }))
+    );
   }
   await auditWrite(token, actor, "stock.handover", ids[0], { count: ids.length, fromLocationId, toLocationId });
   return { handoverIds: ids };
@@ -1554,16 +1620,21 @@ async function handleConfirmHandover(token: string, actor: string, ctx: Ctx, dat
   const pending = rows.filter((r) => String(r.Status).trim() === "PENDING_CONFIRM");
   if (pending.length !== 2) throw new Error("VALIDATION: This handover is already decided or needs management review.");
 
-  for (const row of pending) {
-    const changes: Record<string, unknown> = {};
-    if (!isMismatch) changes.Status = "CONFIRMED";
-    if (data.notes) changes.Notes = `${row.Notes ? `${row.Notes} | ` : ""}Receiver counted ${countedQty}: ${data.notes}`;
-    if (Object.keys(changes).length) {
-      await updateRow(token, "LEDGER", "TxnID", String(row.TxnID), changes, (fresh) => {
-        if (String(fresh.Status).trim() !== "PENDING_CONFIRM") throw new Error("VALIDATION: This handover is already decided or needs management review.");
-      });
-    }
-  }
+  const confirmUpdates = pending
+    .map((row) => {
+      const changes: Record<string, unknown> = {};
+      if (!isMismatch) changes.Status = "CONFIRMED";
+      if (data.notes) changes.Notes = `${row.Notes ? `${row.Notes} | ` : ""}Receiver counted ${countedQty}: ${data.notes}`;
+      return {
+        keyValue: String(row.TxnID),
+        changes,
+        verify: (fresh: Row) => {
+          if (String(fresh.Status).trim() !== "PENDING_CONFIRM") throw new Error("VALIDATION: This handover is already decided or needs management review.");
+        },
+      };
+    })
+    .filter((u) => Object.keys(u.changes).length > 0);
+  await updateRowsBatch(token, "LEDGER", "TxnID", confirmUpdates);
 
   if (isMismatch) {
     await auditWrite(token, actor, "stock.confirmHandover.mismatch", handoverId, { expectedQty, countedQty, notes: data.notes || "" }, "REVIEW");
@@ -1585,11 +1656,18 @@ async function handleHandoverCancel(token: string, actor: string, ctx: Ctx, data
   const matching = ctx.ledger.filter((r) => String(r.HandoverID) === handoverId && r.Type === "HANDOVER");
   if (matching.length !== 2 || matching.some((r) => r.Status !== "PENDING_CONFIRM")) throw new Error("VALIDATION: Only an unconfirmed handover can be cancelled.");
   if (role !== "Admin" && matching.some((r) => r.Actor !== actor)) throw new Error("FORBIDDEN: Only the sender can cancel.");
-  for (const row of matching) {
-    await updateRow(token, "LEDGER", "TxnID", String(row.TxnID), { Status: "VOID", Notes: `${row.Notes || ""} | Cancelled: ${data.notes}` }, (fresh) => {
-      if (String(fresh.Status) !== "PENDING_CONFIRM") throw new Error("VALIDATION: Only an unconfirmed handover can be cancelled.");
-    });
-  }
+  await updateRowsBatch(
+    token,
+    "LEDGER",
+    "TxnID",
+    matching.map((row) => ({
+      keyValue: String(row.TxnID),
+      changes: { Status: "VOID", Notes: `${row.Notes || ""} | Cancelled: ${data.notes}` },
+      verify: (fresh) => {
+        if (String(fresh.Status) !== "PENDING_CONFIRM") throw new Error("VALIDATION: Only an unconfirmed handover can be cancelled.");
+      },
+    }))
+  );
   await auditWrite(token, actor, "handover.cancel", handoverId, data);
   return { status: "CANCELLED" };
 }
@@ -1733,8 +1811,17 @@ async function handleStockReceiveLines(token: string, actor: string, ctx: Ctx, d
     };
   });
   await appendRows(token, "LEDGER", rows);
+  const costUpdates = new Map<string, number>();
   for (const line of prepared) {
-    if (line.hasAmount && line.qtyBase > 0) await updateRow(token, "PRODUCTS", "ProductID", String(line.productId), { Cost: line.amount / line.qtyBase });
+    if (line.hasAmount && line.qtyBase > 0) costUpdates.set(String(line.productId), line.amount / line.qtyBase);
+  }
+  if (costUpdates.size) {
+    await updateRowsBatch(
+      token,
+      "PRODUCTS",
+      "ProductID",
+      [...costUpdates.entries()].map(([productId, Cost]) => ({ keyValue: productId, changes: { Cost } }))
+    );
   }
   await auditWrite(token, actor, "stock.receive", firstTxn, data);
   return { txnIds: rows.map((r) => r.TxnID), billUrl: "" };
@@ -1786,7 +1873,7 @@ export async function writeDirect(action: DirectWriteAction, actor: string, data
   const roles = WRITE_ROLES[action];
   if (!roles) throw new Error("DIRECT_WRITE_UNAVAILABLE: Action not yet ported.");
 
-  const [token, ctx] = await Promise.all([getWriteAccessToken(), loadContext()]);
+  const [token, ctx] = await Promise.all([getWriteAccessToken(), loadContext({ fresh: true })]);
   const user = getUser(ctx, actor);
   if (!user || !isTruthy(user.Active)) throw new Error("FORBIDDEN: Your account could not be found or is inactive.");
   if (!roles.includes(appRole(user.Role))) throw new Error("FORBIDDEN: This action is not available to your role.");
@@ -1795,45 +1882,52 @@ export async function writeDirect(action: DirectWriteAction, actor: string, data
   const begun = await beginOperation(token, operationId, actor, action);
   if (begun.cached !== undefined) return begun.cached;
 
-  try {
-    let result: unknown;
-    switch (action) {
-      case "list.add": result = await handleListAdd(token, actor, ctx, data); break;
-      case "person.add": result = await handlePersonAdd(token, actor, ctx, data); break;
-      case "product.create": result = await handleProductCreate(token, actor, ctx, data); break;
-      case "product.setVendor": result = await handleProductSetVendor(token, actor, ctx, data); break;
-      case "product.editUnit": result = await handleProductEditUnit(token, actor, ctx, data); break;
-      case "product.delete": result = await handleProductDelete(token, actor, ctx, data); break;
-      case "product.restore": result = await handleProductRestore(token, actor, ctx, data); break;
-      case "order.create": result = await handleOrderCreate(token, actor, ctx, data); break;
-      case "order.discardDraft": result = await handleOrderDiscardDraft(token, actor, ctx, data); break;
-      case "order.cancel": result = await handleOrderCancel(token, actor, ctx, data); break;
-      case "order.edit": result = await handleOrderEdit(token, actor, ctx, data); break;
-      case "order.delete": result = await handleOrderDelete(token, actor, ctx, data); break;
-      case "receipt.edit": result = await handleReceiptChange(token, actor, ctx, data, false); break;
-      case "receipt.delete": result = await handleReceiptChange(token, actor, ctx, data, true); break;
-      case "purchase.request": result = await handlePurchaseRequest(token, actor, ctx, data); break;
-      case "purchase.approve": result = await handleDecidePurchaseRequest(token, actor, ctx, data); break;
-      case "purchase.approveMany": result = await handleDecidePurchaseRequestMany(token, actor, ctx, data); break;
-      case "opening.submit": result = await handleOpeningStockSubmit(token, actor, ctx, data); break;
-      case "opening.approve": result = await handleOpeningStockApprove(token, actor, ctx, data); break;
-      case "stock.issue": result = await handleStockIssue(token, actor, ctx, data); break;
-      case "stock.adjust": result = await handleStockAdjustment(token, actor, ctx, data); break;
-      case "stock.handover": result = await handleStockHandover(token, actor, ctx, data); break;
-      case "stock.confirmHandover": result = await handleConfirmHandover(token, actor, ctx, data); break;
-      case "handover.cancel": result = await handleHandoverCancel(token, actor, ctx, data); break;
-      case "stock.receive": result = await handleStockReceive(token, actor, ctx, data); break;
-      case "stock.receiveOrders": result = await handleStockReceiveOrders(token, actor, ctx, data); break;
-      case "service.record": result = await handleServiceRecord(token, actor, ctx, data); break;
+  const audits: Promise<void>[] = [];
+  return deferredAudits.run(audits, async () => {
+    try {
+      let result: unknown;
+      switch (action) {
+        case "list.add": result = await handleListAdd(token, actor, ctx, data); break;
+        case "person.add": result = await handlePersonAdd(token, actor, ctx, data); break;
+        case "product.create": result = await handleProductCreate(token, actor, ctx, data); break;
+        case "product.setVendor": result = await handleProductSetVendor(token, actor, ctx, data); break;
+        case "product.editUnit": result = await handleProductEditUnit(token, actor, ctx, data); break;
+        case "product.delete": result = await handleProductDelete(token, actor, ctx, data); break;
+        case "product.restore": result = await handleProductRestore(token, actor, ctx, data); break;
+        case "order.create": result = await handleOrderCreate(token, actor, ctx, data); break;
+        case "order.discardDraft": result = await handleOrderDiscardDraft(token, actor, ctx, data); break;
+        case "order.cancel": result = await handleOrderCancel(token, actor, ctx, data); break;
+        case "order.edit": result = await handleOrderEdit(token, actor, ctx, data); break;
+        case "order.delete": result = await handleOrderDelete(token, actor, ctx, data); break;
+        case "receipt.edit": result = await handleReceiptChange(token, actor, ctx, data, false); break;
+        case "receipt.delete": result = await handleReceiptChange(token, actor, ctx, data, true); break;
+        case "purchase.request": result = await handlePurchaseRequest(token, actor, ctx, data); break;
+        case "purchase.approve": result = await handleDecidePurchaseRequest(token, actor, ctx, data); break;
+        case "purchase.approveMany": result = await handleDecidePurchaseRequestMany(token, actor, ctx, data); break;
+        case "opening.submit": result = await handleOpeningStockSubmit(token, actor, ctx, data); break;
+        case "opening.approve": result = await handleOpeningStockApprove(token, actor, ctx, data); break;
+        case "stock.issue": result = await handleStockIssue(token, actor, ctx, data); break;
+        case "stock.adjust": result = await handleStockAdjustment(token, actor, ctx, data); break;
+        case "stock.handover": result = await handleStockHandover(token, actor, ctx, data); break;
+        case "stock.confirmHandover": result = await handleConfirmHandover(token, actor, ctx, data); break;
+        case "handover.cancel": result = await handleHandoverCancel(token, actor, ctx, data); break;
+        case "stock.receive": result = await handleStockReceive(token, actor, ctx, data); break;
+        case "stock.receiveOrders": result = await handleStockReceiveOrders(token, actor, ctx, data); break;
+        case "service.record": result = await handleServiceRecord(token, actor, ctx, data); break;
+      }
+      if (/^(product\.|list\.|person\.|stock\.receive)/.test(action)) invalidateStaticCache();
+      await Promise.all([completeOperation(token, operationId, result, begun), ...audits]);
+      return result;
+    } catch (err) {
+      const raw = err instanceof Error ? err.message : String(err);
+      const split = raw.indexOf(":");
+      const coded = split > 0 && /^[A-Z_]+$/.test(raw.slice(0, split));
+      await auditWrite(token, actor, action, "", raw, "FAILED");
+      await Promise.all([
+        failOperation(token, operationId, { error: coded ? raw.slice(0, split) : "HANDLER_ERROR", message: coded ? raw.slice(split + 1).trim() : raw }, begun),
+        ...audits,
+      ]);
+      throw err;
     }
-    await completeOperation(token, operationId, result);
-    return result;
-  } catch (err) {
-    const raw = err instanceof Error ? err.message : String(err);
-    const split = raw.indexOf(":");
-    const coded = split > 0 && /^[A-Z_]+$/.test(raw.slice(0, split));
-    await auditWrite(token, actor, action, "", raw, "FAILED");
-    await failOperation(token, operationId, { error: coded ? raw.slice(0, split) : "HANDLER_ERROR", message: coded ? raw.slice(split + 1).trim() : raw });
-    throw err;
-  }
+  });
 }
