@@ -51,7 +51,7 @@ const ROLE_LABEL: Record<string, string> = {
 
 function initials(name?: string | null, email?: string | null): string {
   const source = name?.trim() || email?.split("@")[0] || "?";
-  const parts = source.split(/[\s._-]+/).filter(Boolean);
+  const parts = source.split(/[\s._-]+/).filter((p) => /^[a-z0-9]/i.test(p));
   if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
   return source.slice(0, 2).toUpperCase();
 }
