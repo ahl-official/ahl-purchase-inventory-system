@@ -1873,6 +1873,10 @@ export async function writeDirect(action: DirectWriteAction, actor: string, data
   const roles = WRITE_ROLES[action];
   if (!roles) throw new Error("DIRECT_WRITE_UNAVAILABLE: Action not yet ported.");
 
+  if (action === "stock.receive" || action === "stock.receiveOrders") {
+    assertNoPhotoAttached(data);
+  }
+
   const [token, ctx] = await Promise.all([getWriteAccessToken(), loadContext({ fresh: true })]);
   const user = getUser(ctx, actor);
   if (!user || !isTruthy(user.Active)) throw new Error("FORBIDDEN: Your account could not be found or is inactive.");

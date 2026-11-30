@@ -17,9 +17,9 @@ export interface CapturedPhoto {
 
 interface PhotoCaptureProps {
   onCapture: (photo: CapturedPhoto | null) => void;
-  /** Longest edge in px after downscaling. 1600 keeps printed bill text legible. */
+  /** Longest edge in px after downscaling. 1280 keeps printed bill text sharp while uploading fast. */
   maxEdge?: number;
-  /** Compression target. Apps Script chokes well before this, so stay conservative. */
+  /** Compression target. Keeping under 300KB makes uploads instant and reliable. */
   targetBytes?: number;
   /** Pass "" when the surrounding panel already carries the heading. */
   label?: string;
@@ -52,9 +52,12 @@ function compressToDataUrl(
   maxEdge: number,
   targetBytes: number
 ): { dataUrl: string; base64: string; sizeBytes: number } {
+  if (!sourceWidth || !sourceHeight) {
+    throw new Error("Invalid image dimensions.");
+  }
   const scale = Math.min(1, maxEdge / Math.max(sourceWidth, sourceHeight));
-  const width = Math.round(sourceWidth * scale);
-  const height = Math.round(sourceHeight * scale);
+  const width = Math.max(1, Math.round(sourceWidth * scale));
+  const height = Math.max(1, Math.round(sourceHeight * scale));
 
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -73,7 +76,7 @@ function compressToDataUrl(
   let base64 = "";
   let sizeBytes = 0;
 
-  for (const quality of [0.82, 0.7, 0.6, 0.5, 0.42, 0.35]) {
+  for (const quality of [0.75, 0.65, 0.52, 0.42, 0.35]) {
     dataUrl = canvas.toDataURL("image/jpeg", quality);
     base64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
     sizeBytes = base64Bytes(base64);
@@ -83,10 +86,69 @@ function compressToDataUrl(
   return { dataUrl, base64, sizeBytes };
 }
 
+async function processImageFile(
+  file: File,
+  maxEdge: number,
+  targetBytes: number
+): Promise<{ dataUrl: string; base64: string; sizeBytes: number }> {
+  let source: CanvasImageSource | null = null;
+  let sourceWidth = 0;
+  let sourceHeight = 0;
+  let cleanup = () => {};
+
+  if (typeof createImageBitmap === "function") {
+    try {
+      const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+      source = bitmap;
+      sourceWidth = bitmap.width;
+      sourceHeight = bitmap.height;
+      cleanup = () => bitmap.close();
+    } catch {
+      try {
+        const bitmap = await createImageBitmap(file);
+        source = bitmap;
+        sourceWidth = bitmap.width;
+        sourceHeight = bitmap.height;
+        cleanup = () => bitmap.close();
+      } catch {
+        source = null;
+      }
+    }
+  }
+
+  if (!source) {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error("Could not read that image file."));
+        };
+        image.src = objectUrl;
+      });
+      source = img;
+      sourceWidth = img.naturalWidth;
+      sourceHeight = img.naturalHeight;
+      cleanup = () => URL.revokeObjectURL(objectUrl);
+    } catch (err) {
+      URL.revokeObjectURL(objectUrl);
+      throw err;
+    }
+  }
+
+  try {
+    return compressToDataUrl(source, sourceWidth, sourceHeight, maxEdge, targetBytes);
+  } finally {
+    cleanup();
+  }
+}
+
 export function PhotoCapture({
   onCapture,
-  maxEdge = 1600,
-  targetBytes = 600 * 1024,
+  maxEdge = 1280,
+  targetBytes = 250 * 1024,
   label = "Photo of the physical bill",
   disabled = false,
 }: PhotoCaptureProps) {
@@ -94,6 +156,7 @@ export function PhotoCapture({
   const [photo, setPhoto] = useState<CapturedPhoto | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(false);
+  const [processing, setProcessing] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -163,25 +226,30 @@ export function PhotoCapture({
       setError("The camera is still warming up. Try again in a moment.");
       return;
     }
-    try {
-      const { dataUrl, base64, sizeBytes } = compressToDataUrl(
-        video,
-        video.videoWidth,
-        video.videoHeight,
-        maxEdge,
-        targetBytes
-      );
-      stopStream();
-      commit({
-        dataUrl,
-        base64,
-        sizeBytes,
-        mimeType: "image/jpeg",
-        fileName: `bill-${Date.now()}.jpg`,
-      });
-    } catch {
-      setError("Could not capture the frame. Try again.");
-    }
+    setProcessing(true);
+    setTimeout(() => {
+      try {
+        const { dataUrl, base64, sizeBytes } = compressToDataUrl(
+          video,
+          video.videoWidth,
+          video.videoHeight,
+          maxEdge,
+          targetBytes
+        );
+        stopStream();
+        commit({
+          dataUrl,
+          base64,
+          sizeBytes,
+          mimeType: "image/jpeg",
+          fileName: `bill-${Date.now()}.jpg`,
+        });
+      } catch {
+        setError("Could not capture the frame. Try again.");
+      } finally {
+        setProcessing(false);
+      }
+    }, 16);
   }, [commit, maxEdge, stopStream, targetBytes]);
 
   const handleFile = useCallback(
@@ -192,15 +260,12 @@ export function PhotoCapture({
         return;
       }
       setError(null);
+      setProcessing(true);
 
-      const objectUrl = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => {
+      void (async () => {
         try {
-          const { dataUrl, base64, sizeBytes } = compressToDataUrl(
-            img,
-            img.naturalWidth,
-            img.naturalHeight,
+          const { dataUrl, base64, sizeBytes } = await processImageFile(
+            file,
             maxEdge,
             targetBytes
           );
@@ -209,19 +274,16 @@ export function PhotoCapture({
             base64,
             sizeBytes,
             mimeType: "image/jpeg",
-            fileName: `bill-${Date.now()}.jpg`,
+            fileName: file.name
+              ? `bill-${Date.now()}-${file.name.replace(/[^a-zA-Z0-9.-]/g, "_")}`
+              : `bill-${Date.now()}.jpg`,
           });
         } catch {
           setError("Could not process that image.");
         } finally {
-          URL.revokeObjectURL(objectUrl);
+          setProcessing(false);
         }
-      };
-      img.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        setError("Could not read that image file.");
-      };
-      img.src = objectUrl;
+      })();
     },
     [commit, maxEdge, targetBytes]
   );
@@ -230,6 +292,7 @@ export function PhotoCapture({
     stopStream();
     setPhoto(null);
     setError(null);
+    setProcessing(false);
     setMode("idle");
     if (fileInputRef.current) fileInputRef.current.value = "";
     onCapture(null);
@@ -257,10 +320,22 @@ export function PhotoCapture({
         accept="image/*"
         capture="environment"
         className="hidden"
-        onChange={(e) => handleFile(e.target.files?.[0])}
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (fileInputRef.current) fileInputRef.current.value = "";
+          handleFile(file);
+        }}
       />
 
-      {mode === "idle" && (
+      {processing && (
+        <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-border bg-muted/40 px-5 py-8 text-center">
+          <RefreshCw className="mb-2 size-6 animate-spin text-brand" />
+          <p className="text-sm font-medium text-foreground">Processing bill photo…</p>
+          <p className="mt-1 text-xs text-muted-foreground">Compressing and optimizing image for fast upload</p>
+        </div>
+      )}
+
+      {mode === "idle" && !processing && (
         <div className="rounded-lg border border-dashed border-border bg-muted/40 px-5 py-8 text-center">
           <Camera className="mx-auto mb-3 size-8 text-muted-foreground/60" />
           <p className="mx-auto mb-5 max-w-sm text-sm text-muted-foreground">
@@ -272,7 +347,7 @@ export function PhotoCapture({
               type="button"
               size="lg"
               onClick={startCamera}
-              disabled={disabled || starting}
+              disabled={disabled || starting || processing}
               className="h-11 px-5"
             >
               <Camera className="size-4" />
@@ -283,7 +358,7 @@ export function PhotoCapture({
               size="lg"
               variant="outline"
               onClick={() => fileInputRef.current?.click()}
-              disabled={disabled}
+              disabled={disabled || processing}
               className="h-11 px-5"
             >
               <Upload className="size-4" />
@@ -293,7 +368,7 @@ export function PhotoCapture({
         </div>
       )}
 
-      {mode === "live" && (
+      {mode === "live" && !processing && (
         <div className="space-y-3">
           <div className="relative overflow-hidden rounded-lg border border-border bg-foreground">
             <video
@@ -324,7 +399,7 @@ export function PhotoCapture({
         </div>
       )}
 
-      {mode === "captured" && photo && (
+      {mode === "captured" && photo && !processing && (
         <div className="space-y-3">
           <div className="overflow-hidden rounded-lg border border-border bg-muted/40">
             {/* Local canvas output, not a remote asset: next/image adds nothing here. */}

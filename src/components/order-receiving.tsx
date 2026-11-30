@@ -81,8 +81,9 @@ function ReceiptBasket({orders,catalogue:c,vendor,busy,onSubmit}:{orders:Receivi
     e.preventDefault(); setError('');
     if(!selected.length){setError('Enter a received quantity for at least one product.');return;}
     if(orders.some(o=>!Number.isFinite(Number(quantities[o.orderId]))||Number(quantities[o.orderId])<0||Number(quantities[o.orderId])>o.remaining)){setError('Received quantities must be between zero and the outstanding quantity.');return;}
+    const photoPayload = photo ? { base64: photo.base64, mimeType: photo.mimeType, fileName: photo.fileName } : undefined;
     const ok=await onSubmit('stock.receiveOrders',{
-      vendorId:vendor,date,invoiceNo:invoice,notes,receivedByName:receiver.trim(),photo,
+      vendorId:vendor,date,invoiceNo:invoice,notes,receivedByName:receiver.trim(),photo: photoPayload,
       discountedAmount:discount===''?undefined:Number(discount),
       lines:selected.map(o=>({poId:o.orderId,productId:o.productId,qty:Number(quantities[o.orderId]),amount:lineAmount(o)==null?undefined:lineAmount(o),gstPercent:gst[o.orderId]?Number(gst[o.orderId]):undefined})),
     });
@@ -108,6 +109,6 @@ function ReceiptBasket({orders,catalogue:c,vendor,busy,onSubmit}:{orders:Receivi
     </div>
     <PhotoCapture key={photoKey} label="Bill photo" onCapture={setPhoto} disabled={busy}/>
     {error&&<p role="alert" className="text-sm text-danger">{error}</p>}
-    <Button type="submit" disabled={busy||!selected.length}>{busy?'Saving delivery…':`Receive ${selected.length} ${selected.length===1?'product':'products'}`}</Button>
+    <Button type="submit" disabled={busy||!selected.length}>{busy ? (photo ? 'Saving delivery & uploading bill…' : 'Saving delivery…') : `Receive ${selected.length} ${selected.length===1?'product':'products'}`}</Button>
   </fieldset></form>;
 }

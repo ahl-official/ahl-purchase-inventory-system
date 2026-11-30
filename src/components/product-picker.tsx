@@ -50,7 +50,7 @@ export function ProductPicker({ products, vendors, vendorId, value, onChange, di
     <TextInput role="combobox" aria-expanded={open} autoComplete="off" disabled={disabled} placeholder="Type to search, or tap to pick" value={open ? q : chosen?.name ?? ''}
       onFocus={() => { setQ(''); setOpen(true); setCreating(false); }} onBlur={() => { if (!creating) setOpen(false); }} onChange={e => { setQ(e.target.value); setOpen(true); }} />
     {required && <input tabIndex={-1} aria-hidden required value={value} onChange={() => {}} className="pointer-events-none absolute inset-x-0 bottom-0 h-px opacity-0" />}
-    {open && creating && <div onMouseDown={e => e.preventDefault()} className="absolute z-20 mt-1 w-full space-y-3 rounded-xl border bg-card p-3 shadow-lg">
+    {open && creating && <div className="absolute z-20 mt-1 w-full space-y-3 rounded-xl border bg-card p-3 shadow-lg">
       <p className="text-sm font-semibold">Add new product</p>
       {error && <p className="text-xs text-danger">{error}</p>}
       <label className="grid gap-1 text-xs">Product name<TextInput value={name} onChange={e => setName(e.target.value)} placeholder="As printed on the pack" /></label>

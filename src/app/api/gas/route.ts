@@ -47,6 +47,13 @@ function splitError(raw: string) {
 // a PurchaseCoordinator cannot issue stock by hand-crafting a fetch.
 type SessionAction = Exclude<AppsScriptAction, "auth.login">;
 
+function hasAttachedPhoto(data: unknown): boolean {
+  if (!data || typeof data !== "object") return false;
+  const d = data as Record<string, unknown>;
+  const has = (v: unknown) => !!(v && typeof v === "object" && (v as Record<string, unknown>).base64);
+  return has(d.photo) || has(d.productPhoto);
+}
+
 // Keep this in sync with the `roles` map in apps-script/Code.gs -- a role granted there but not
 // here never reaches the backend at all (rejected here first), which is easy to miss since the
 // automated tests call Apps Script directly and skip this route entirely.
@@ -163,7 +170,11 @@ export async function POST(request: Request) {
   // only an "action not yet ported" result falls back to Apps Script. Once writeDirect
   // has marked an operation STARTED, a failure is a real answer -- silently retrying a
   // mutation through a second path is a correctness risk reads don't have.
-  if (isDirectWriteAction(action)) {
+  // When a bill or product photo is attached, service-account direct write has no Drive
+  // quota and always falls back to Apps Script. Bypassing directWrite upfront saves 5-8s of
+  // loadContext, beginOperation, and audit roundtrips.
+  const photoAttached = (action === "stock.receive" || action === "stock.receiveOrders") && hasAttachedPhoto(data);
+  if (isDirectWriteAction(action) && !photoAttached) {
     try {
       const data_ = await writeDirect(action, actor, (data as Record<string, unknown>) ?? {});
       return NextResponse.json({ ok: true, data: data_ }, { status: 200 });
