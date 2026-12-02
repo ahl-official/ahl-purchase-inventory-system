@@ -151,9 +151,11 @@ async function appendRows(token: string, sheetName: string, records: Record<stri
 }
 
 /** PRODUCTS' "Unit Price (Rs)" column, mirrored from Views.gs's productUnitPriceFormula --
- * the price from that product's most recently dated PURCHASE_TRACKER row, matched by name. */
-function productUnitPriceFormula(row: number): string {
-  const name = `B${row}`;
+ * the price from that product's most recently dated PURCHASE_TRACKER row, matched by name.
+ * nameCol is looked up from the live header row, not hardcoded -- PRODUCTS' column order isn't
+ * fixed (e.g. SKU was inserted after ProductID), so Name's letter can change. */
+function productUnitPriceFormula(row: number, nameCol: string): string {
+  const name = `${nameCol}${row}`;
   return `=IFERROR(INDEX(FILTER(PURCHASE_TRACKER!K2:K,PURCHASE_TRACKER!F2:F=${name},PURCHASE_TRACKER!B2:B=MAXIFS(PURCHASE_TRACKER!B2:B,PURCHASE_TRACKER!F2:F,${name})),1),"")`;
 }
 
@@ -514,9 +516,10 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
   // Unit Price (Rs) is a formula column, not written by appendRow -- set it on just this new
   // row so the product doesn't sit with a blank price until the next full view refresh.
   const priceCol = productHeaders.indexOf("Unit Price (Rs)");
-  if (priceCol >= 0) {
+  const nameCol = productHeaders.indexOf("Name");
+  if (priceCol >= 0 && nameCol >= 0) {
     const newRow = liveProducts.length + 2;
-    await setCellFormula(token, "PRODUCTS", `${colLetter(priceCol + 1)}${newRow}`, productUnitPriceFormula(newRow));
+    await setCellFormula(token, "PRODUCTS", `${colLetter(priceCol + 1)}${newRow}`, productUnitPriceFormula(newRow, colLetter(nameCol + 1)));
   }
   await auditWrite(token, actor, "product.create", id, data);
   return { productId: id, name, sku };
