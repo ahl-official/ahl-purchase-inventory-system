@@ -425,6 +425,43 @@ async function handlePersonAdd(token: string, actor: string, ctx: Ctx, data: Rec
  * allowBothProductType() (a spreadsheet dropdown-validation convenience, cosmetic
  * only, not yet ported).
  */
+const SKU_UNIT_WORDS = /^(ML|GM|GMS|G|KG|L|LTR|OZ|CM|MM|PCS)$/i;
+
+/**
+ * "Argon Oil Shampoo 250ml" -> "AOS-250": initials of every real word, plus the size number
+ * from whichever word carries it (attached, "250ml", or separate, "250 ML") -- that word (or
+ * pair) contributes its number, not a letter, to the initials.
+ */
+function generateSkuBase(name: string): string {
+  const words = name.trim().split(/\s+/);
+  let sizeNum: string | null = null;
+  const initials: string[] = [];
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const attached = /^(\d+(?:\.\d+)?)(ML|GM|GMS|G|KG|L|LTR|OZ|CM|MM|PCS)$/i.exec(w);
+    if (attached) { if (sizeNum === null) sizeNum = attached[1]; continue; }
+    if (/^\d+(?:\.\d+)?$/.test(w) && i + 1 < words.length && SKU_UNIT_WORDS.test(words[i + 1])) {
+      if (sizeNum === null) sizeNum = w;
+      i += 1; // also skip the unit word that follows
+      continue;
+    }
+    const letter = w.match(/[A-Za-z]/)?.[0];
+    if (letter) initials.push(letter.toUpperCase());
+  }
+  const base = initials.join("") || name.replace(/[^A-Za-z]/g, "").slice(0, 3).toUpperCase() || "SKU";
+  return sizeNum ? `${base}-${sizeNum}` : base;
+}
+
+/** Appends -2, -3, ... on a collision so two differently-worded products that reduce to the
+ * same initials (e.g. two different 250ml shampoos) never share a code. */
+function generateUniqueSku(name: string, existing: Set<string>): string {
+  const base = generateSkuBase(name);
+  if (!existing.has(base)) return base;
+  let n = 2;
+  while (existing.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
 async function handleProductCreate(token: string, actor: string, ctx: Ctx, data: Record<string, unknown>) {
   const name = String(data.name || "").replace(/\s+/g, " ").trim();
   const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
@@ -463,11 +500,15 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
   if (liveProducts.some((r) => normName(String(r.data.Name)) === normName(name))) throw new Error("DUPLICATE: This product already exists.");
   const max = liveProducts.reduce((m, r) => { const n = /^PRD-(\d+)$/.exec(String(r.data.ProductID)); return n ? Math.max(m, Number(n[1])) : m; }, 0);
   const id = `PRD-${String(max + 1).padStart(4, "0")}`;
+  // A SKU (e.g. AOS-250 for "Argon Oil Shampoo 250ml") is only generated for Retail/Both --
+  // it's what gets printed/scanned on a retail product's QR label, not the internal ProductID.
+  const existingSkus = new Set(liveProducts.map((r) => String(r.data.SKU || "").trim().toUpperCase()).filter(Boolean));
+  const sku = (productType === "Retail" || productType === "Both") ? generateUniqueSku(name, existingSkus) : "";
   await appendRow(token, "PRODUCTS", {
     ProductID: id, Name: name, CategoryID: data.categoryId, IssueUOM: issueUom, PurchaseUOM: purchaseUom, ConvFactor: conv,
     Cost: cost, GSTPercent: gst / 100, VendorID: data.vendorId || "", ReorderLevel: reorder, Active: true,
     Notes: [String(data.brand || "").trim() ? `Brand: ${String(data.brand).trim()}` : "", String(data.notes || "").trim().slice(0, 300)].filter(Boolean).join(" | "),
-    ProductType: productType,
+    ProductType: productType, SKU: sku,
     ...(productType === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
   });
   // Unit Price (Rs) is a formula column, not written by appendRow -- set it on just this new
@@ -478,7 +519,7 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
     await setCellFormula(token, "PRODUCTS", `${colLetter(priceCol + 1)}${newRow}`, productUnitPriceFormula(newRow));
   }
   await auditWrite(token, actor, "product.create", id, data);
-  return { productId: id, name };
+  return { productId: id, name, sku };
 }
 
 /** Ported 1:1 from Operations.gs processProductSetVendor. */

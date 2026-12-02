@@ -101,6 +101,7 @@ function ProductRow({
         </div>
         <p className="mt-0.5 text-xs text-muted-foreground">
           {product.id}
+          {product.sku && <> · SKU {product.sku}</>}
           {cat && <> · {cat.name}</>}
           {vendor && <> · {vendor.name}</>}
           <> · {product.purchaseUom} → {product.uom}</>

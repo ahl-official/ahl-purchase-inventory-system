@@ -21,7 +21,7 @@ export function NewProductForm({ catalogue, onCreated, onPrintLabel }: { catalog
   const [categoryId, setCategoryId] = useState(''), [vendorId, setVendorId] = useState(''), [otherVendor, setOtherVendor] = useState('');
   const [brandNew, setBrandNew] = useState(''), [referenceNumber, setReferenceNumber] = useState(''), [length, setLength] = useState(''), [size, setSize] = useState('');
   const unit = catalogue.categories.find(c => c.id === categoryId)?.unit;
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [created, setCreated] = useState<{ productId: string; name: string } | null>(null);
+  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [created, setCreated] = useState<{ productId: string; name: string; sku?: string } | null>(null);
   const same = purchaseUom === issueUom;
   const isSell = type === 'Sell';
 
@@ -36,7 +36,7 @@ export function NewProductForm({ catalogue, onCreated, onPrintLabel }: { catalog
       if (!added.ok || !added.data) { setBusy(false); setError(added.ok ? 'Could not add that vendor.' : added.message); return; }
       vendor = added.data.id;
     }
-    const r = await postAction<{ productId: string; name: string }>('product.create', {
+    const r = await postAction<{ productId: string; name: string; sku?: string }>('product.create', {
       name, brand, productType: type, purchaseUom, issueUom, convFactor: same ? 1 : Number(conv), categoryId, cost: '', gstPercent: 0, vendorId: vendor, reorderLevel: 0,
       ...(isSell ? { brandNew, referenceNumber, length, size } : {}),
     });
@@ -49,7 +49,7 @@ export function NewProductForm({ catalogue, onCreated, onPrintLabel }: { catalog
   return <Panel>
     <div className="border-b p-5"><h2 className="font-semibold">Add new product</h2><p className="mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">Create it once. Its QR label is ready straight away, and it appears in Requests, Purchases and Issue stock.</p></div>
     <form onSubmit={submit} className="grid gap-5 p-5 sm:grid-cols-2 sm:p-6">
-      {created && <div className="grid gap-3 sm:col-span-2"><StatusBanner tone="success" title={`${created.name} added (${created.productId})`}>Print its QR label now and stick one on every tube or bottle.</StatusBanner>
+      {created && <div className="grid gap-3 sm:col-span-2"><StatusBanner tone="success" title={`${created.name} added (${created.productId})`}>{created.sku && <>SKU: <strong>{created.sku}</strong> — use this for its QR code. </>}Print its QR label now and stick one on every tube or bottle.</StatusBanner>
         <button type="button" onClick={() => onPrintLabel(created.productId)} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-brand px-4 text-sm font-semibold text-white"><QrCode className="size-4" />Print QR label</button></div>}
       {error && <div className="sm:col-span-2"><StatusBanner tone="error" title="Could not add product">{error}</StatusBanner></div>}
       <label className="grid gap-2 text-sm sm:col-span-2">Product name (as printed on the pack)<TextInput required minLength={3} maxLength={120} value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Wella Koleston 7/1" /></label>
