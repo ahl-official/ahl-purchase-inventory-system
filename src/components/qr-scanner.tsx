@@ -8,15 +8,24 @@ import { Button } from "@/components/ui/button";
 interface QrScannerProps {
   onDecode: (text: string) => void;
   onClose: () => void;
+  /** Keep the camera running after a decode instead of closing it -- for scanning a stack of
+   * items one after another (count-by-scan), not just picking a single product once. */
+  continuous?: boolean;
 }
+
+/** After a continuous-mode decode, how long to ignore further reads -- the same code is still
+ * sitting in frame for several video frames in a row; without this one physical scan would
+ * count several times before the person moves to the next item. */
+const RESCAN_COOLDOWN_MS = 1200;
 
 /** Long edge of the offscreen decode canvas. Small enough to keep jsQR fast
  * and light on battery, large enough to read a printed label at arm's length. */
 const DECODE_EDGE = 480;
 
-export function QrScanner({ onDecode, onClose }: QrScannerProps) {
+export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
   const [error, setError] = useState<string | null>(null);
   const [starting, setStarting] = useState(true);
+  const [justScanned, setJustScanned] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -28,11 +37,16 @@ export function QrScanner({ onDecode, onClose }: QrScannerProps) {
   useEffect(() => {
     onDecodeRef.current = onDecode;
   }, [onDecode]);
+  const continuousRef = useRef(continuous);
+  useEffect(() => {
+    continuousRef.current = continuous;
+  }, [continuous]);
 
   useEffect(() => {
     let stream: MediaStream | null = null;
     let frame: number | null = null;
     let stopped = false;
+    let pausedUntil = 0;
 
     // A hoisted function declaration (not a hook-tracked callback) so it can
     // call itself for the next frame without a stale-closure lint concern.
@@ -40,7 +54,7 @@ export function QrScanner({ onDecode, onClose }: QrScannerProps) {
       if (stopped) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video && canvas && video.videoWidth) {
+      if (video && canvas && video.videoWidth && Date.now() >= pausedUntil) {
         const scale = Math.min(1, DECODE_EDGE / Math.max(video.videoWidth, video.videoHeight));
         const width = Math.round(video.videoWidth * scale);
         const height = Math.round(video.videoHeight * scale);
@@ -52,10 +66,18 @@ export function QrScanner({ onDecode, onClose }: QrScannerProps) {
           const imageData = ctx.getImageData(0, 0, width, height);
           const result = jsQR(imageData.data, width, height);
           if (result?.data) {
-            stopped = true;
-            stream?.getTracks().forEach((track) => track.stop());
+            if (!continuousRef.current) {
+              stopped = true;
+              stream?.getTracks().forEach((track) => track.stop());
+              onDecodeRef.current(result.data);
+              return;
+            }
+            // Keep the camera running -- count this one hit, then ignore the same
+            // still-in-frame code for a bit before the next physical item can register.
+            pausedUntil = Date.now() + RESCAN_COOLDOWN_MS;
+            setJustScanned(true);
+            setTimeout(() => setJustScanned(false), 350);
             onDecodeRef.current(result.data);
-            return;
           }
         }
       }
@@ -134,7 +156,7 @@ export function QrScanner({ onDecode, onClose }: QrScannerProps) {
               Starting camera…
             </div>
           )}
-          <div className="pointer-events-none absolute inset-8 rounded-lg border-2 border-white/70" />
+          <div className={`pointer-events-none absolute inset-8 rounded-lg border-2 transition-colors ${justScanned ? "border-success bg-success/20" : "border-white/70"}`} />
         </div>
       )}
       <canvas ref={canvasRef} className="hidden" />
