@@ -500,11 +500,11 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
   if (liveProducts.some((r) => normName(String(r.data.Name)) === normName(name))) throw new Error("DUPLICATE: This product already exists.");
   const max = liveProducts.reduce((m, r) => { const n = /^PRD-(\d+)$/.exec(String(r.data.ProductID)); return n ? Math.max(m, Number(n[1])) : m; }, 0);
   const id = `PRD-${String(max + 1).padStart(4, "0")}`;
-  // A SKU (e.g. AOS-250 for "Argan Oil Shampoo", 1 TUBE = 250 ML) is only generated for
-  // Retail/Both -- it's what gets printed/scanned on a retail product's QR label, not the
-  // internal ProductID.
+  // A SKU (e.g. AOS-250 for "Argan Oil Shampoo", 1 TUBE = 250 ML) is generated for every
+  // product type -- it's what gets printed/scanned on a product's QR label, not the internal
+  // ProductID.
   const existingSkus = new Set(liveProducts.map((r) => String(r.data.SKU || "").trim().toUpperCase()).filter(Boolean));
-  const sku = (productType === "Retail" || productType === "Both") ? generateUniqueSku(name, conv, existingSkus) : "";
+  const sku = generateUniqueSku(name, conv, existingSkus);
   await appendRow(token, "PRODUCTS", {
     ProductID: id, Name: name, CategoryID: data.categoryId, IssueUOM: issueUom, PurchaseUOM: purchaseUom, ConvFactor: conv,
     Cost: cost, GSTPercent: gst / 100, VendorID: data.vendorId || "", ReorderLevel: reorder, Active: true,
