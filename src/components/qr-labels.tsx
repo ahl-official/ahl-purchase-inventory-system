@@ -20,11 +20,14 @@ type Size = keyof typeof SIZES;
 /** Suggest a size from how much one pack holds; the person can change it. */
 const suggest = (p: Product): Size => (p.conversion <= 100 ? "S" : p.conversion <= 500 ? "M" : "L");
 
-interface Label { productId: string; name: string; copies: number; size: Size; dataUrl: string }
+interface Label { productId: string; code: string; name: string; copies: number; size: Size; dataUrl: string }
 
-/** One QR per product (it encodes the product id), printed once per physical tube or bottle --
- * so the count to print is never typed in, it's exactly how many of that product are on hand
- * right now (stock balance converted down to whole packs/bottles, not the raw ml/gm figure). */
+/** One QR per product, printed once per physical tube or bottle -- so the count to print is
+ * never typed in, it's exactly how many of that product are on hand right now (stock balance
+ * converted down to whole packs/bottles, not the raw ml/gm figure). The QR encodes the
+ * product's SKU (its human-readable code, e.g. AOS-250), not the internal ProductID -- every
+ * scanner in the app matches on SKU first and falls back to ProductID, so labels already
+ * printed before this change keep working. */
 export function QrLabels({ products, preset, balanceOf }: { products: Product[]; preset: { id: string; n: number } | null; balanceOf: (productId: string) => number }) {
   const [search, setSearch] = useState(""), [type, setType] = useState("");
   const [selected, setSelected] = useState<Record<string, boolean>>(preset ? { [preset.id]: true } : {});
@@ -40,10 +43,10 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
 
   const generate = async () => {
     setGenerating(true);
-    const next = await Promise.all(products.filter((p) => selected[p.id] && packsOf(p) > 0).map(async (p) => ({
-      productId: p.id, name: p.name, copies: packsOf(p), size: sizeOf(p),
-      dataUrl: await QRCode.toDataURL(p.id, { margin: 0, width: 400 }),
-    })));
+    const next = await Promise.all(products.filter((p) => selected[p.id] && packsOf(p) > 0).map(async (p) => {
+      const code = p.sku || p.id;
+      return { productId: p.id, code, name: p.name, copies: packsOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 0, width: 400 }) };
+    }));
     setGenerating(false);
     setLabels(next);
   };
@@ -68,7 +71,7 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
         {shown.map((p) => { const packs = packsOf(p); return <li key={p.id} className="flex flex-wrap items-center gap-3 p-4 sm:px-5">
           <label className="flex items-center gap-3 min-w-0 flex-1 basis-56">
             <input type="checkbox" className="size-4 shrink-0" aria-label={`Include ${p.name}`} disabled={!packs} checked={!!selected[p.id] && packs > 0} onChange={(e) => setSelected({ ...selected, [p.id]: e.target.checked })} />
-            <span className="min-w-0"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.id}</p></span>
+            <span className="min-w-0"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.sku || p.id}</p></span>
           </label>
           <Select aria-label={`Label size for ${p.name}`} className="w-44" value={sizeOf(p)} onChange={(e) => setSizes({ ...sizes, [p.id]: e.target.value as Size })}>{(Object.keys(SIZES) as Size[]).map((k) => <option key={k} value={k}>{SIZES[k].label}</option>)}</Select>
           <p className={cn("w-28 shrink-0 text-right text-sm tabular", packs ? "font-medium" : "text-muted-foreground")}>{packs} {p.purchaseUom.toLowerCase()} in stock</p>
@@ -91,7 +94,7 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
               <img src={l.dataUrl} alt={`QR code for ${l.name}`} style={{ width: `${s.qr}mm`, height: `${s.qr}mm` }} />
               <div className="qr-label-text">
                 <p style={{ fontSize: `${s.name}pt` }}>{l.name}</p>
-                <p style={{ fontSize: `${s.id}pt` }}>{l.productId}</p>
+                <p style={{ fontSize: `${s.id}pt` }}>{l.code}</p>
               </div>
             </div>
           );

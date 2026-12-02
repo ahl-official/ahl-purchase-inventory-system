@@ -32,6 +32,15 @@ export function groupProducts(products: Product[], vendors: Lookup[], vendorId: 
   return groups.filter(g => g.items.length).map(g => ({ ...g, items: byStock(g.items) }));
 }
 
+/** QR labels now print/encode a product's SKU, not its ProductID -- but labels already printed
+ * and stuck on physical stock still carry the old ProductID, so every scanner keeps matching
+ * either one, forever. Never remove the ProductID fallback. */
+export function findByScanCode(products: Product[], code: string): Product | undefined {
+  const target = code.trim().toLowerCase();
+  if (!target) return undefined;
+  return products.find((p) => p.sku && p.sku.trim().toLowerCase() === target) || products.find((p) => p.id.trim().toLowerCase() === target);
+}
+
 /** e.g. 750 ML in a product bought by the Tube (60 ML each) -> "12 Tube + 30 ML". Nothing to show when the stock and purchase unit are the same (conversion 1). */
 export function packLabel(p: Product | undefined, qty: number) {
   if (!p || p.conversion <= 1 || qty <= 0) return undefined;

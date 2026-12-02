@@ -106,12 +106,12 @@ type FmsCell = string | number;
 interface FmsRow { rowNumber: number; data: Record<string, FmsCell>; }
 
 async function readHeaders(token: string): Promise<string[]> {
-  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A4:AF4?valueRenderOption=UNFORMATTED_VALUE`);
+  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A4:AH4?valueRenderOption=UNFORMATTED_VALUE`);
   return ((json.values?.[0] as unknown[]) || []).map((h) => String(h ?? "").trim());
 }
 
 async function readRows(token: string, headers: string[]): Promise<FmsRow[]> {
-  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A${FMS_DATA_START_ROW}:AF${FMS_DATA_END_ROW}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
+  const json = await fmsFetch(token, `/values/${encodeURIComponent(FMS_TAB)}!A${FMS_DATA_START_ROW}:AH${FMS_DATA_END_ROW}?valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=SERIAL_NUMBER`);
   const values: unknown[][] = json.values || [];
   return values.map((r, i) => {
     const data: Record<string, FmsCell> = {};
@@ -180,7 +180,7 @@ async function writeCells(token: string, headers: string[], rowNumber: number, v
 // ---------------------------------------------------------------- shape returned to the UI
 
 export interface FmsHandover {
-  handoverId: string; date: string; category: string; investmentLevel: string; productName: string; qtyGiven: number;
+  handoverId: string; date: string; category: string; investmentLevel: string; skuCode: string; productName: string; qtyGiven: number;
   technician: string; clientName: string; service: string; handoverCheck: string; handoverTimestamp: string;
   appliedToClient: string; appliedTimestamp: string; qtyOnBill: number | null; billTally: string;
   billNo: string; billProofPhoto: string; billProofStatus: string; billTallyTimestamp: string;
@@ -213,7 +213,7 @@ function mapRow(row: FmsRow): FmsHandover {
 
   return {
     handoverId: String(d["Handover ID"] || ""), date: serialToIso(d["Date"]), category: String(d["Category"] || ""),
-    investmentLevel: String(d["Investment Level"] || ""), productName: String(d["Product Name"] || ""),
+    investmentLevel: String(d["Investment Level"] || ""), skuCode: String(d["SKU Code"] || ""), productName: String(d["Product Name"] || ""),
     qtyGiven: Number(d["Qty Given"]) || 0, technician: String(d["Technician"] || ""), clientName: String(d["Client Name"] || ""),
     service: String(d["Service"] || ""), handoverCheck: String(d["Handover Check"] || ""), handoverTimestamp: serialToIso(d["Handover Timestamp"]),
     appliedToClient: String(d["Applied to Client?"] || ""), appliedTimestamp: serialToIso(d["Applied Timestamp"]),
@@ -306,6 +306,7 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
 
     const product = getProduct(ctx, productId)!;
     const type = product.ProductType === "Sell" ? "Sell" : "Retail";
+    const skuCode = String(product["SKU"] || "").trim();
     const brandNew = String(product["Brand New"] || "").trim();
     const referenceNumber = String(product["Reference Number"] || "").trim();
     const length = String(product["Length"] || "").trim();
@@ -324,7 +325,7 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
       rowNumber,
       values: {
         "Handover ID": handoverId, Date: serialDate, Category: category,
-        "Investment Level": "", "Product Name": productName, "Qty Given": qtyGiven,
+        "Investment Level": "", "SKU Code": skuCode, "Product Name": productName, "Qty Given": qtyGiven,
         Technician: technician, "Client Name": clientName, Service: service, Type: type,
         ...(type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
         "Handover Check": "Handover OK",

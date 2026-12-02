@@ -21,7 +21,7 @@ import { productCorrection } from '@/lib/product-correction';
 import type { MovementHistory } from '@/lib/movement-history';
 import { postAction } from '@/lib/api-client';
 import { downloadCsv } from '@/lib/csv';
-import { EMPTY_CATALOGUE, norm, packLabel, type Catalogue } from '@/lib/catalogue';
+import { EMPTY_CATALOGUE, norm, packLabel, findByScanCode, type Catalogue } from '@/lib/catalogue';
 import type { AppsScriptAction } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -270,7 +270,7 @@ function StockForm({ form, data, office, admin, busy, onSubmit, onClose, onCatal
   const lineAmountOf = (l: { qty: string; unitPrice: string }) => l.unitPrice === '' ? 0 : Number(l.qty) * Number(l.unitPrice);
   const lineGstAmountOf = (l: { qty: string; unitPrice: string; gstPercent: string }) => l.gstPercent === '' ? 0 : Math.round(lineAmountOf(l) * Number(l.gstPercent)) / 100;
   const taxable = lines.reduce((sum, l) => sum + lineAmountOf(l), 0), gstAmount = lines.reduce((sum, l) => sum + lineGstAmountOf(l), 0);
-  const handleScan = (code: string) => { const match = products.find(p => p.id === code); if (!match) { setScanError("That code doesn't match a product you can issue."); return; } if (lineBasket) { setLines(ls => { const empty = ls.find(l => !l.productId); return empty ? ls.map(l => l.id === empty.id ? { ...l, productId: match.id } : l) : [...ls, { id: Date.now(), productId: match.id, qty: '', unitPrice: '', gstPercent: '', requestId: '' }]; }); setScanning(false); setScanError(''); return; } setProductId(match.id); setScanning(false); setScanError(''); };
+  const handleScan = (code: string) => { const match = findByScanCode(products, code); if (!match) { setScanError("That code doesn't match a product you can issue."); return; } if (lineBasket) { setLines(ls => { const empty = ls.find(l => !l.productId); return empty ? ls.map(l => l.id === empty.id ? { ...l, productId: match.id } : l) : [...ls, { id: Date.now(), productId: match.id, qty: '', unitPrice: '', gstPercent: '', requestId: '' }]; }); setScanning(false); setScanError(''); return; } setProductId(match.id); setScanning(false); setScanError(''); };
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault(); if (kind === 'order' && form.draftBatchId) { setExtraError(''); const discarded = await postAction('order.discardDraft', { batchId: form.draftBatchId }); if (!discarded.ok) { setExtraError(discarded.message); return; } } const common = { productId, qty: Number(qty), notes: note, date }; let action: AppsScriptAction = ({ request: 'purchase.request', order: 'order.create', receive: 'stock.receive', handover: 'stock.handover', issue: 'stock.issue', correction: 'stock.adjust' } as const)[kind]; let values: object = common;
     // Request and handover are entered in the purchase unit (bottles) but, unlike receive/order,

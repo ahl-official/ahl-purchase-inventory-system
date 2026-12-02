@@ -17,7 +17,7 @@ export interface FmsHandover {
   investigationNeeded: string; investigationStatus: string; investigationNotes: string;
   qtyReturned: number | null; investigationReturnTimestamp: string; qtyOutstanding: number | null;
   finalStatus: string; closedTimestamp: string;
-  type: string; brandNew: string; referenceNumber: string; length: string; size: string;
+  type: string; brandNew: string; referenceNumber: string; length: string; size: string; skuCode: string;
 }
 
 interface BasketLine {
@@ -417,8 +417,12 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                   return (
                     <div
                       key={line.id}
-                      className="grid items-end gap-3 rounded-xl border border-border bg-card p-3 sm:grid-cols-[1fr_8rem_auto]"
+                      className="grid items-end gap-3 rounded-xl border border-border bg-card p-3 sm:grid-cols-[7rem_1fr_8rem_auto]"
                     >
+                      <Field title="SKU Code">
+                        <TextInput readOnly disabled value={pObj?.sku || ''} placeholder="—" />
+                      </Field>
+
                       <Field title={`Product #${idx + 1}`}>
                         <ProductPicker
                           products={catalogue.products}
@@ -586,7 +590,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                           const unit = catalogue.products.find(x => x.name === h.productName)?.purchaseUom || '';
                           return (
                             <li key={h.handoverId} className="py-2 flex items-center justify-between">
-                              <span>{h.productName} · <strong>{h.qtyGiven} {unit}</strong></span>
+                              <span>{h.skuCode && <span className="font-mono text-xs text-muted-foreground">{h.skuCode} · </span>}{h.productName} · <strong>{h.qtyGiven} {unit}</strong></span>
                               <span className="text-xs text-muted-foreground font-mono">{h.handoverId}</span>
                             </li>
                           );
@@ -788,6 +792,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
             {closed.slice(0, 20).map(h => (
               <li key={h.handoverId} className="flex flex-wrap items-center justify-between gap-2 p-4 text-sm">
                 <div>
+                  {h.skuCode && <span className="font-mono text-xs text-muted-foreground">{h.skuCode} · </span>}
                   <span className="font-medium text-foreground">{h.productName}</span>
                   <span className="text-muted-foreground"> · Qty: {h.qtyGiven} · {h.technician} · {h.clientName}</span>
                   {h.billNo && <span className="ml-2 text-xs text-brand font-medium">Bill #{h.billNo}</span>}

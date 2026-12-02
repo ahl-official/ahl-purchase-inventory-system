@@ -4,7 +4,7 @@ import { Loader2, Minus, ScanLine, X } from 'lucide-react';
 import { Panel, Select } from './ui/field';
 import { Button } from './ui/button';
 import { QrScanner } from './qr-scanner';
-import type { Catalogue } from '@/lib/catalogue';
+import { findByScanCode, type Catalogue } from '@/lib/catalogue';
 import type { Handover } from './operations-hub';
 import { cn } from '@/lib/utils';
 
@@ -41,7 +41,7 @@ export function ScanMovement({ catalogue: c, stock, locationId, office, pendingH
   const balanceOf = (productId: string) => stock.find(s => s.productId === productId)?.locationBalances?.[locationId] ?? 0;
 
   const handleOutScan = (code: string) => {
-    const p = c.products.find(x => x.id === code);
+    const p = findByScanCode(c.products, code);
     if (!p) { setScanError("That code doesn't match a known product."); return; }
     setScanError('');
     const current = outTally[p.id]?.count || 0;
@@ -52,7 +52,7 @@ export function ScanMovement({ catalogue: c, stock, locationId, office, pendingH
   // Confirming a handover "in" only makes sense at the receiving studio, not Head Office.
   const pendingForScan = office ? [] : pendingHandovers;
   const handleInScan = (code: string) => {
-    const p = c.products.find(x => x.id === code);
+    const p = findByScanCode(c.products, code);
     if (!p) { setScanError("That code doesn't match a known product."); return; }
     const match = pendingForScan.find(h => h.productId === p.id);
     if (!match) { setScanError(`${p.name} isn't on any pending handover to you.`); return; }
