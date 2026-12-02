@@ -7,6 +7,7 @@ import { Printer, Search } from "lucide-react";
 import { Panel, Select, TextInput } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
 import { norm, type Product } from "@/lib/catalogue";
+import { cn } from "@/lib/utils";
 
 // Label sizes in millimetres and points: tubes are small, bottles medium, tubs and cans large.
 const SIZES = {
@@ -21,23 +22,26 @@ const suggest = (p: Product): Size => (p.conversion <= 100 ? "S" : p.conversion 
 
 interface Label { productId: string; name: string; copies: number; size: Size; dataUrl: string }
 
-/** One QR per product (it encodes the product id), printed once per physical tube or bottle. */
-export function QrLabels({ products, preset }: { products: Product[]; preset: { id: string; n: number } | null }) {
+/** One QR per product (it encodes the product id), printed once per physical tube or bottle --
+ * so the count to print is never typed in, it's exactly how many of that product are on hand
+ * right now (stock balance converted down to whole packs/bottles, not the raw ml/gm figure). */
+export function QrLabels({ products, preset, balanceOf }: { products: Product[]; preset: { id: string; n: number } | null; balanceOf: (productId: string) => number }) {
   const [search, setSearch] = useState(""), [type, setType] = useState("");
-  const [copies, setCopies] = useState<Record<string, number>>(preset ? { [preset.id]: preset.n } : {});
+  const [selected, setSelected] = useState<Record<string, boolean>>(preset ? { [preset.id]: true } : {});
   const [sizes, setSizes] = useState<Record<string, Size>>({});
   const [labels, setLabels] = useState<Label[] | null>(null), [generating, setGenerating] = useState(false);
 
   const sizeOf = (p: Product) => sizes[p.id] ?? suggest(p);
+  const packsOf = (p: Product) => Math.max(0, Math.round(balanceOf(p.id) / (p.conversion || 1)));
   const shown = products
     .filter((p) => (!type || p.productType === type) && norm(p.name).includes(norm(search)))
     .sort((a, b) => Number(b.id === preset?.id) - Number(a.id === preset?.id) || a.name.localeCompare(b.name));
-  const total = Object.values(copies).reduce((s, n) => s + (n || 0), 0);
+  const total = shown.filter((p) => selected[p.id]).reduce((s, p) => s + packsOf(p), 0);
 
   const generate = async () => {
     setGenerating(true);
-    const next = await Promise.all(products.filter((p) => (copies[p.id] || 0) > 0).map(async (p) => ({
-      productId: p.id, name: p.name, copies: copies[p.id], size: sizeOf(p),
+    const next = await Promise.all(products.filter((p) => selected[p.id] && packsOf(p) > 0).map(async (p) => ({
+      productId: p.id, name: p.name, copies: packsOf(p), size: sizeOf(p),
       dataUrl: await QRCode.toDataURL(p.id, { margin: 0, width: 400 }),
     })));
     setGenerating(false);
@@ -55,17 +59,20 @@ export function QrLabels({ products, preset }: { products: Product[]; preset: { 
 
   return <>
     <Panel>
-      <div className="border-b p-5"><h2 className="font-semibold">QR labels</h2><p className="mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">Print a code once per product, then stick a copy on every tube or bottle that arrives. Pick a label size that fits the pack, set the number of copies, then print.</p></div>
+      <div className="border-b p-5"><h2 className="font-semibold">QR labels</h2><p className="mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">Print a code once per product, then stick a copy on every tube or bottle that arrives. The number of copies is always exactly how many are in stock right now -- pick which products to print, pick a label size that fits the pack, then print.</p></div>
       <div className="grid gap-3 border-b p-5 sm:grid-cols-[1fr_160px]">
         <label className="relative"><Search className="absolute left-3 top-3.5 size-4 text-muted-foreground" /><TextInput aria-label="Search products" placeholder="Search products…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></label>
         <Select aria-label="Product type" value={type} onChange={(e) => setType(e.target.value)}><option value="">All types</option>{["Consumable", "Retail", "Both"].map((t) => <option key={t}>{t}</option>)}</Select>
       </div>
       <ul className="divide-y">
-        {shown.map((p) => <li key={p.id} className="flex flex-wrap items-center gap-3 p-4 sm:px-5">
-          <div className="min-w-0 flex-1 basis-56"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.id}</p></div>
+        {shown.map((p) => { const packs = packsOf(p); return <li key={p.id} className="flex flex-wrap items-center gap-3 p-4 sm:px-5">
+          <label className="flex items-center gap-3 min-w-0 flex-1 basis-56">
+            <input type="checkbox" className="size-4 shrink-0" aria-label={`Include ${p.name}`} disabled={!packs} checked={!!selected[p.id] && packs > 0} onChange={(e) => setSelected({ ...selected, [p.id]: e.target.checked })} />
+            <span className="min-w-0"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.id}</p></span>
+          </label>
           <Select aria-label={`Label size for ${p.name}`} className="w-44" value={sizeOf(p)} onChange={(e) => setSizes({ ...sizes, [p.id]: e.target.value as Size })}>{(Object.keys(SIZES) as Size[]).map((k) => <option key={k} value={k}>{SIZES[k].label}</option>)}</Select>
-          <TextInput type="number" min={0} step={1} aria-label={`Copies of ${p.name}`} className="w-20 text-right" placeholder="0" value={copies[p.id] ?? ""} onChange={(e) => setCopies({ ...copies, [p.id]: Math.max(0, Math.floor(Number(e.target.value)) || 0) })} />
-        </li>)}
+          <p className={cn("w-28 shrink-0 text-right text-sm tabular", packs ? "font-medium" : "text-muted-foreground")}>{packs} {p.purchaseUom.toLowerCase()} in stock</p>
+        </li>; })}
         {!shown.length && <li className="px-6 py-12 text-center text-sm text-muted-foreground">No matching products.</li>}
       </ul>
       <div className="sticky bottom-0 flex items-center justify-between gap-3 rounded-b-2xl border-t bg-card p-4 sm:p-5">
