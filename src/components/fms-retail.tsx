@@ -1,12 +1,13 @@
 'use client';
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
-import { Loader2, Plus, RefreshCw, Trash2 } from 'lucide-react';
+import { Loader2, Plus, RefreshCw, ScanLine, Trash2 } from 'lucide-react';
 import { Panel, Select, TextInput } from './ui/field';
 import { Button } from './ui/button';
 import { PhotoCapture, type CapturedPhoto } from './photo-capture';
 import { ProductPicker } from './product-picker';
+import { QrScanner } from './qr-scanner';
 import { postAction } from '@/lib/api-client';
-import type { Catalogue } from '@/lib/catalogue';
+import { findByScanCode, type Catalogue } from '@/lib/catalogue';
 import { cn } from '@/lib/utils';
 
 export interface FmsHandover {
@@ -128,6 +129,9 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
   const [investigateForms, setInvestigateForms] = useState<Record<string, { status: string; notes: string }>>({});
   const [returnForms, setReturnForms] = useState<Record<string, string>>({});
 
+  const [scanningLineId, setScanningLineId] = useState<number | null>(null);
+  const [scanError, setScanError] = useState('');
+
   const load = useCallback(async () => {
     setLoading(true);
     setError('');
@@ -156,6 +160,15 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
 
   const updateLine = (id: number, patch: Partial<BasketLine>) => {
     setLines(prev => prev.map(l => l.id === id ? { ...l, ...patch } : l));
+  };
+
+  const handleScan = (lineId: number, code: string) => {
+    const found = findByScanCode(catalogue.products, code);
+    if (!found) { setScanError("That code doesn't match a known product."); setScanningLineId(null); return; }
+    setScanError('');
+    updateLine(lineId, { productId: found.id });
+    if (!category) setCategory(guessFmsCategory(found.productType));
+    setScanningLineId(null);
   };
 
   const getAvailableStock = (prodId: string) => {
@@ -419,26 +432,31 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                       key={line.id}
                       className="grid items-end gap-3 rounded-xl border border-border bg-card p-3 sm:grid-cols-[7rem_1fr_8rem_auto]"
                     >
+                      {scanningLineId === line.id && <div className="sm:col-span-4"><QrScanner onDecode={code => handleScan(line.id, code)} onClose={() => setScanningLineId(null)} /></div>}
+                      {scanningLineId !== line.id && <>
                       <Field title="SKU Code">
                         <TextInput readOnly disabled value={pObj?.sku || ''} placeholder="—" />
                       </Field>
 
                       <Field title={`Product #${idx + 1}`}>
-                        <ProductPicker
-                          products={catalogue.products}
-                          vendors={catalogue.vendors}
-                          vendorId=""
-                          value={line.productId}
-                          required
-                          unitOf={x => x.purchaseUom}
-                          categories={catalogue.categories}
-                          onCreated={onCatalogueChange}
-                          onChange={id => {
-                            updateLine(line.id, { productId: id });
-                            const found = catalogue.products.find(x => x.id === id);
-                            if (!category && found) setCategory(guessFmsCategory(found.productType));
-                          }}
-                        />
+                        <div className="flex gap-2">
+                          <ProductPicker
+                            products={catalogue.products}
+                            vendors={catalogue.vendors}
+                            vendorId=""
+                            value={line.productId}
+                            required
+                            unitOf={x => x.purchaseUom}
+                            categories={catalogue.categories}
+                            onCreated={onCatalogueChange}
+                            onChange={id => {
+                              updateLine(line.id, { productId: id });
+                              const found = catalogue.products.find(x => x.id === id);
+                              if (!category && found) setCategory(guessFmsCategory(found.productType));
+                            }}
+                          />
+                          <Button type="button" variant="outline" onClick={() => { setScanError(''); setScanningLineId(line.id); }}><ScanLine className="size-4" /></Button>
+                        </div>
                       </Field>
 
                       <Field title={`Qty${pObj?.purchaseUom ? ` (${pObj.purchaseUom})` : ''}`}>
@@ -478,12 +496,14 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                           )}
                         </div>
                       )}
+                      </>}
                     </div>
                   );
                 })}
               </div>
             </div>
 
+            {scanError && <p className="rounded-xl bg-danger-subtle p-3 text-sm text-danger sm:col-span-2">{scanError}</p>}
             {error && <p className="rounded-xl bg-danger-subtle p-3 text-sm text-danger sm:col-span-2">{error}</p>}
 
             <div className="sm:col-span-2 pt-2">
