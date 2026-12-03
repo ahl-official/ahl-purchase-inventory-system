@@ -49,7 +49,9 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
     setGenerating(true);
     const next = await Promise.all(products.filter(includedOf).map(async (p) => {
       const code = p.sku || p.id;
-      return { productId: p.id, code, copies: copiesOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 0, width: 400 }) };
+      // A quiet (white) border + high error correction so a phone camera can actually lock onto
+      // a tiny printed code -- margin: 0 left the dark modules with no border to focus against.
+      return { productId: p.id, code, copies: copiesOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 2, width: 400, errorCorrectionLevel: "H" }) };
     }));
     setGenerating(false);
     setLabels(next);

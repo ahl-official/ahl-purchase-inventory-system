@@ -33,7 +33,9 @@ export interface QrLabelInput { code: string; conversion: number }
  * .qr-label layout (0.8mm padding, ~0.8mm gap between QR and code). */
 export async function buildQrLabelPdf({ code, conversion }: QrLabelInput): Promise<Uint8Array> {
   const size = LABEL_SIZES[suggestLabelSize(conversion)];
-  const qrPng = await QRCode.toBuffer(code, { type: "png", margin: 0, width: 400 });
+  // A quiet (white) border and high error correction are what let a phone camera's scanner
+  // actually lock onto a tiny printed code -- margin: 0 strips the border a scanner hunts for.
+  const qrPng = await QRCode.toBuffer(code, { type: "png", margin: 2, width: 400, errorCorrectionLevel: "H" });
 
   const doc = await PDFDocument.create();
   const pageW = size.w * MM_TO_PT, pageH = size.h * MM_TO_PT;
