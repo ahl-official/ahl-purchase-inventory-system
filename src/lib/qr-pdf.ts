@@ -22,7 +22,7 @@ export function suggestLabelSize(conversion: number): "S" | "M" | "L" {
 }
 
 const LABEL_SIZES = {
-  S: { w: 14, h: 16, qr: 11, codeSize: 4.5 },
+  S: { w: 12, h: 12, qr: 8, codeSize: 4 },
   M: { w: 18, h: 20, qr: 15, codeSize: 5.5 },
   L: { w: 24, h: 27, qr: 20, codeSize: 6.5 },
 } as const;

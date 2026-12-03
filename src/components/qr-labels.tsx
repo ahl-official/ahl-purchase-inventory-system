@@ -12,7 +12,7 @@ import { norm, type Product } from "@/lib/catalogue";
 // No product name goes on the label at all -- just the QR and its SKU code underneath, small --
 // so the label itself stays tiny; a product is identified off it by the printed file's own name.
 const SIZES = {
-  S: { label: "Small 14 × 16 mm", w: 14, h: 16, qr: 11, code: 4.5 },
+  S: { label: "Small 12 × 12 mm", w: 12, h: 12, qr: 8, code: 4 },
   M: { label: "Medium 18 × 20 mm", w: 18, h: 20, qr: 15, code: 5.5 },
   L: { label: "Large 24 × 27 mm", w: 24, h: 27, qr: 20, code: 6.5 },
 } as const;
