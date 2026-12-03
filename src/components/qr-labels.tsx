@@ -31,6 +31,7 @@ interface Label { productId: string; code: string; copies: number; size: Size; d
  * labels already printed before this change keep working. */
 export function QrLabels({ products, preset, balanceOf }: { products: Product[]; preset: { id: string; n: number } | null; balanceOf: (productId: string) => number }) {
   const [search, setSearch] = useState(""), [type, setType] = useState("");
+  const [selected, setSelected] = useState<Record<string, boolean>>(preset ? { [preset.id]: true } : {});
   const [copies, setCopies] = useState<Record<string, number>>(preset ? { [preset.id]: preset.n } : {});
   const [sizes, setSizes] = useState<Record<string, Size>>({});
   const [labels, setLabels] = useState<Label[] | null>(null), [generating, setGenerating] = useState(false);
@@ -41,11 +42,12 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
   const shown = products
     .filter((p) => (!type || p.productType === type) && norm(p.name).includes(norm(search)))
     .sort((a, b) => Number(b.id === preset?.id) - Number(a.id === preset?.id) || a.name.localeCompare(b.name));
-  const total = shown.reduce((s, p) => s + (copiesOf(p) || 0), 0);
+  const includedOf = (p: Product) => !!selected[p.id] && copiesOf(p) > 0;
+  const total = shown.filter(includedOf).reduce((s, p) => s + copiesOf(p), 0);
 
   const generate = async () => {
     setGenerating(true);
-    const next = await Promise.all(products.filter((p) => copiesOf(p) > 0).map(async (p) => {
+    const next = await Promise.all(products.filter(includedOf).map(async (p) => {
       const code = p.sku || p.id;
       return { productId: p.id, code, copies: copiesOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 0, width: 400 }) };
     }));
@@ -64,14 +66,17 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
 
   return <>
     <Panel>
-      <div className="border-b p-5"><h2 className="font-semibold">QR labels</h2><p className="mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">Print a code once per product, then stick a copy on every tube or bottle that arrives. Copies start prefilled with how many are in stock, but any product can be printed in any quantity -- pick a label size that fits the pack, set the count, then print.</p></div>
+      <div className="border-b p-5"><h2 className="font-semibold">QR labels</h2><p className="mt-1 max-w-lg text-xs leading-relaxed text-muted-foreground">Check the products you want to print. Copies start prefilled with how many are in stock, but any product can be printed in any quantity -- pick a label size that fits the pack, set the count, then print.</p></div>
       <div className="grid gap-3 border-b p-5 sm:grid-cols-[1fr_160px]">
         <label className="relative"><Search className="absolute left-3 top-3.5 size-4 text-muted-foreground" /><TextInput aria-label="Search products" placeholder="Search products…" className="pl-9" value={search} onChange={(e) => setSearch(e.target.value)} /></label>
         <Select aria-label="Product type" value={type} onChange={(e) => setType(e.target.value)}><option value="">All types</option>{["Consumable", "Retail", "Both"].map((t) => <option key={t}>{t}</option>)}</Select>
       </div>
       <ul className="divide-y">
         {shown.map((p) => { const packs = packsOf(p); return <li key={p.id} className="flex flex-wrap items-center gap-3 p-4 sm:px-5">
-          <div className="min-w-0 flex-1 basis-56"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.sku || p.id} · {packs} {p.purchaseUom.toLowerCase()} in stock</p></div>
+          <label className="flex items-center gap-3 min-w-0 flex-1 basis-56">
+            <input type="checkbox" className="size-4 shrink-0" aria-label={`Select ${p.name}`} checked={!!selected[p.id]} onChange={(e) => setSelected({ ...selected, [p.id]: e.target.checked })} />
+            <span className="min-w-0"><p className="break-words text-sm font-medium">{p.name}</p><p className="mt-1 text-xs text-muted-foreground">{p.productType} · {p.uom} · {p.sku || p.id} · {packs} {p.purchaseUom.toLowerCase()} in stock</p></span>
+          </label>
           <Select aria-label={`Label size for ${p.name}`} className="w-44" value={sizeOf(p)} onChange={(e) => setSizes({ ...sizes, [p.id]: e.target.value as Size })}>{(Object.keys(SIZES) as Size[]).map((k) => <option key={k} value={k}>{SIZES[k].label}</option>)}</Select>
           <TextInput type="number" min={0} step={1} aria-label={`Copies of ${p.name}`} className="w-20 text-right" placeholder="0" value={copiesOf(p)} onChange={(e) => setCopies({ ...copies, [p.id]: Math.max(0, Math.floor(Number(e.target.value)) || 0) })} />
         </li>; })}
