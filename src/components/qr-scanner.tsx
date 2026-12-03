@@ -18,9 +18,10 @@ interface QrScannerProps {
  * count several times before the person moves to the next item. */
 const RESCAN_COOLDOWN_MS = 1200;
 
-/** Long edge of the offscreen decode canvas. Small enough to keep jsQR fast
- * and light on battery, large enough to read a printed label at arm's length. */
-const DECODE_EDGE = 480;
+/** Long edge of the offscreen decode canvas. Bigger than the old 480px so a small printed
+ * label still has enough pixels-per-module to decode from further away or at an angle --
+ * jsQR runs once per animation frame regardless, so this costs a bit of CPU, not scan speed. */
+const DECODE_EDGE = 900;
 
 export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
   const [error, setError] = useState<string | null>(null);
@@ -90,8 +91,10 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
           throw new Error("NO_CAMERA_API");
         }
         const opened = await navigator.mediaDevices.getUserMedia({
-          // "environment" = rear camera on a phone; desktops fall back to the only one.
-          video: { facingMode: { ideal: "environment" } },
+          // "environment" = rear camera on a phone; desktops fall back to the only one. A
+          // higher requested resolution gives jsQR more pixels per QR module to work with on
+          // a small printed label -- the browser clamps to whatever the camera actually has.
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
           audio: false,
         });
         if (stopped) {
@@ -99,6 +102,12 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
           return;
         }
         stream = opened;
+        // Push the camera into continuous autofocus where the device supports it, so it keeps
+        // hunting for focus instead of locking once and leaving a close-up label blurry.
+        const [track] = opened.getVideoTracks();
+        if (track && "applyConstraints" in track) {
+          void track.applyConstraints({ advanced: [{ focusMode: "continuous" } as MediaTrackConstraintSet] }).catch(() => undefined);
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = opened;
           await videoRef.current.play().catch(() => undefined);
