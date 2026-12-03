@@ -1,6 +1,6 @@
 /**
- * Stores each product's canonical QR label PDF in Drive, link written into PRODUCTS' "QR Code"
- * column. One file per product, named "<Product Name> QR.pdf", kept up to date: regenerating a
+ * Stores each product's canonical QR label JPEG in Drive, link written into PRODUCTS' "QR Code"
+ * column. One file per product, named "<Product Name> QR.jpg", kept up to date: regenerating a
  * product's label overwrites the same file (same Drive link) rather than creating a duplicate.
  *
  * Own token cache, like every other write module in this app (sheets-write.ts, sheets-fms.ts,
@@ -87,6 +87,17 @@ async function findExistingFile(token: string, rootId: string, name: string): Pr
   return json.files?.[0]?.id || null;
 }
 
+/** Older stored labels were PDFs, named "<Product Name> QR.pdf" -- when regenerating as JPEG
+ * (a different file name), find and trash any leftover PDF(s) for this product so they don't
+ * sit around orphaned once the "QR Code" column link moves to the new JPEG file. */
+async function trashStaleFiles(token: string, rootId: string, productName: string, keepName: string): Promise<void> {
+  const base = productName.replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 150).replace(/'/g, "\\'");
+  const q = `name contains '${base} QR.' and '${rootId}' in parents and trashed = false`;
+  const json = await driveFetch(token, `/files?q=${encodeURIComponent(q)}&fields=files(id,name)&${SHARED_DRIVE_PARAMS}`);
+  const stale = (json.files as { id: string; name: string }[] | undefined)?.filter((f) => f.name !== keepName) || [];
+  await Promise.all(stale.map((f) => driveFetch(token, `/files/${f.id}?${SHARED_DRIVE_PARAMS}`, { method: "PATCH", body: JSON.stringify({ trashed: true }) })));
+}
+
 async function setAnyoneReader(token: string, fileId: string): Promise<void> {
   try {
     await driveFetch(token, `/files/${fileId}/permissions?supportsAllDrives=true`, { method: "POST", body: JSON.stringify({ role: "reader", type: "anyone" }) });
@@ -97,24 +108,25 @@ async function setAnyoneReader(token: string, fileId: string): Promise<void> {
 
 /** A file name can't carry Drive/filesystem-hostile characters -- strip them rather than fail. */
 function safeFileName(productName: string): string {
-  return `${productName.replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 150)} QR.pdf`;
+  return `${productName.replace(/[\\/:*?"<>|]+/g, " ").trim().slice(0, 150)} QR.jpg`;
 }
 
 export interface SavedQrLabel { fileId: string; url: string }
 
-/** Creates (or, if a same-named file already exists, overwrites) this product's QR label PDF,
+/** Creates (or, if a same-named file already exists, overwrites) this product's QR label JPEG,
  * returning its Drive view link -- what gets written into PRODUCTS' "QR Code" column. */
-export async function saveQrLabelPdf(productName: string, pdfBytes: Uint8Array): Promise<SavedQrLabel> {
+export async function saveQrLabelImage(productName: string, imageBytes: Uint8Array): Promise<SavedQrLabel> {
   const token = await getToken();
   const rootId = await getRootFolder(token);
   const name = safeFileName(productName);
   const existingId = await findExistingFile(token, rootId, name);
-  const bytes = Buffer.from(pdfBytes);
+  await trashStaleFiles(token, rootId, productName, name);
+  const bytes = Buffer.from(imageBytes);
 
   if (existingId) {
     await fetch(`https://www.googleapis.com/upload/drive/v3/files/${existingId}?uploadType=media&${SHARED_DRIVE_PARAMS}`, {
       method: "PATCH",
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/pdf" },
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "image/jpeg" },
       body: bytes as unknown as BodyInit,
       cache: "no-store",
     });
@@ -124,7 +136,7 @@ export async function saveQrLabelPdf(productName: string, pdfBytes: Uint8Array):
   const boundary = `ahlflow_${Date.now()}`;
   const body = Buffer.concat([
     Buffer.from(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify({ name, parents: [rootId] })}\r\n`),
-    Buffer.from(`--${boundary}\r\nContent-Type: application/pdf\r\n\r\n`),
+    Buffer.from(`--${boundary}\r\nContent-Type: image/jpeg\r\n\r\n`),
     bytes,
     Buffer.from(`\r\n--${boundary}--`),
   ]);

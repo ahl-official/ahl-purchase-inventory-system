@@ -520,19 +520,19 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
     const newRow = liveProducts.length + 2;
     await setCellFormula(token, "PRODUCTS", `${colLetter(priceCol + 1)}${newRow}`, productUnitPriceFormula(newRow, colLetter(nameCol + 1)));
   }
-  // A ready-to-print QR label PDF, stored once in Drive and linked from this row -- for
+  // A ready-to-print QR label JPEG, stored once in Drive and linked from this row -- for
   // Retail/Both only, same scope as the SKU-less Sell/Consumable products that don't get one
   // yet. Never fails product creation: a Drive/QR hiccup here shouldn't block adding the
   // product, same reasoning as auditWrite below.
   if (productType === "Retail" || productType === "Both") {
     try {
-      const { buildQrLabelPdf } = await import("./qr-pdf");
-      const { saveQrLabelPdf } = await import("./qr-drive");
-      const pdfBytes = await buildQrLabelPdf({ code: sku, conversion: conv });
-      const saved = await saveQrLabelPdf(name, pdfBytes);
+      const { buildQrLabelJpeg } = await import("./qr-image");
+      const { saveQrLabelImage } = await import("./qr-drive");
+      const imageBytes = await buildQrLabelJpeg({ code: sku, conversion: conv });
+      const saved = await saveQrLabelImage(name, imageBytes);
       await updateRow(token, "PRODUCTS", "ProductID", id, { "QR Code": saved.url });
     } catch (err) {
-      console.error("Could not generate/save QR label PDF:", err);
+      console.error("Could not generate/save QR label image:", err);
     }
   }
   await auditWrite(token, actor, "product.create", id, data);
