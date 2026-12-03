@@ -9,6 +9,7 @@
  *
  * SERVER ONLY -- uses @napi-rs/canvas and Node's Buffer-returning QRCode.toBuffer.
  */
+import path from "node:path";
 import QRCode from "qrcode";
 import { GlobalFonts, createCanvas, Image } from "@napi-rs/canvas";
 
@@ -16,7 +17,12 @@ const FONT_FAMILY = "AHL Flow Label";
 let fontRegistered = false;
 function ensureFont() {
   if (fontRegistered) return;
-  GlobalFonts.registerFromPath(require.resolve("dejavu-fonts-ttf/ttf/DejaVuSans.ttf"), FONT_FAMILY);
+  // Resolved via the package's package.json (a plain .json the bundler can trace normally)
+  // rather than require.resolve()-ing the .ttf path directly -- a raw font file isn't a module
+  // Node or the bundler knows how to resolve/trace, so the path is built at runtime instead.
+  const pkgPath = require.resolve("dejavu-fonts-ttf/package.json");
+  const fontPath = path.join(path.dirname(pkgPath), "ttf", "DejaVuSans.ttf");
+  GlobalFonts.registerFromPath(fontPath, FONT_FAMILY);
   fontRegistered = true;
 }
 

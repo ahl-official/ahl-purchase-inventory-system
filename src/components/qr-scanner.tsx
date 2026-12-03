@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import jsQR from "jsqr";
 import { AlertTriangle, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
@@ -18,24 +17,51 @@ interface QrScannerProps {
  * count several times before the person moves to the next item. */
 const RESCAN_COOLDOWN_MS = 1200;
 
-/** Long edge of the offscreen decode canvas. Bigger than the old 480px so a small printed
- * label still has enough pixels-per-module to decode from further away or at an angle --
- * jsQR runs once per animation frame regardless, so this costs a bit of CPU, not scan speed. */
-const DECODE_EDGE = 900;
-
-/** The browser's own barcode reader (Chrome/Android, hardware accelerated) is markedly more
- * sensitive than jsQR's pure-JS decoder, especially on a small or angled code -- use it when
- * the device has it and fall back to jsQR (works everywhere, including iOS Safari) otherwise. */
+/** zxing-wasm (loaded from a CDN, like the phone's own BarcodeDetector it backs up) reads a QR
+ * code the pure-JS jsQR decoder used to miss -- small, tilted, slightly blurred, held further
+ * from the camera. Loaded once per page, shared by every scanner instance. */
+interface ZxingReadResult { text: string }
+interface ZxingWasmGlobal {
+  readBarcodes(source: ImageData, opts: { formats: string[]; tryHarder: boolean; maxNumberOfSymbols: number }): Promise<ZxingReadResult[]>;
+  prepareZXingModule(opts: { fireImmediately: boolean }): void;
+}
 interface DetectedBarcode { rawValue: string }
 interface BarcodeDetectorLike { detect(source: CanvasImageSource): Promise<DetectedBarcode[]> }
 declare global {
-  interface Window { BarcodeDetector?: { new (opts?: { formats: string[] }): BarcodeDetectorLike } }
+  interface Window {
+    ZXingWASM?: ZxingWasmGlobal;
+    BarcodeDetector?: { new (opts?: { formats: string[] }): BarcodeDetectorLike };
+  }
 }
 
-/** A code that's genuinely too small/far in the raw frame still often decodes fine once we
- * digitally crop to the middle and blow it up -- the same trick a dedicated scanner app's
- * "auto-zoom" does, just done in software instead of waiting for the person to move closer. */
-const ZOOM_CROP_FRACTION = 0.45;
+const ZXING_SCRIPT_SRC = "https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.6/dist/iife/reader/index.js";
+
+let zxingPromise: Promise<ZxingWasmGlobal> | null = null;
+/** Starts loading zxing-wasm the moment any scanner mounts (not when the first frame needs it),
+ * so by the time a frame actually needs decoding the module is already warm. */
+function loadZxing(): Promise<ZxingWasmGlobal> {
+  if (window.ZXingWASM) return Promise.resolve(window.ZXingWASM);
+  if (zxingPromise) return zxingPromise;
+  zxingPromise = new Promise((resolve, reject) => {
+    const existing = document.querySelector<HTMLScriptElement>(`script[src="${ZXING_SCRIPT_SRC}"]`);
+    const onReady = () => {
+      if (!window.ZXingWASM) { reject(new Error("ZXingWASM did not load")); return; }
+      window.ZXingWASM.prepareZXingModule({ fireImmediately: true });
+      resolve(window.ZXingWASM);
+    };
+    if (existing) {
+      if (window.ZXingWASM) onReady();
+      else existing.addEventListener("load", onReady, { once: true });
+      return;
+    }
+    const script = document.createElement("script");
+    script.src = ZXING_SCRIPT_SRC;
+    script.onload = onReady;
+    script.onerror = () => reject(new Error("Failed to load zxing-wasm"));
+    document.head.appendChild(script);
+  });
+  return zxingPromise;
+}
 
 export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
   const [error, setError] = useState<string | null>(null);
@@ -43,7 +69,6 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
   const [justScanned, setJustScanned] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
 
   // Keep a stable ref to the latest onDecode so the camera-lifecycle effect
   // below can run exactly once (mount/unmount) instead of restarting the
@@ -57,66 +82,60 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
     continuousRef.current = continuous;
   }, [continuous]);
 
+  // Start warming up zxing-wasm as soon as a scanner appears on screen, in parallel with the
+  // camera permission prompt, instead of waiting until the first frame needs decoding.
+  useEffect(() => {
+    void loadZxing().catch(() => undefined);
+  }, []);
+
   useEffect(() => {
     let stream: MediaStream | null = null;
-    let frame: number | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
     let pausedUntil = 0;
-    let busy = false;
-    const detector = typeof window !== "undefined" && window.BarcodeDetector
-      ? new window.BarcodeDetector({ formats: ["qr_code"] })
-      : null;
+    let frameCount = 0;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const native = window.BarcodeDetector ? new window.BarcodeDetector({ formats: ["qr_code"] }) : null;
 
-    async function decode(canvas: HTMLCanvasElement, width: number, height: number): Promise<string | null> {
-      if (detector) {
-        try {
-          const found = await detector.detect(canvas);
-          if (found[0]?.rawValue) return found[0].rawValue;
-        } catch {
-          // Fall through to jsQR below.
-        }
-      }
-      const ctx = canvas.getContext("2d", { willReadFrequently: true });
-      if (!ctx) return null;
-      const imageData = ctx.getImageData(0, 0, width, height);
-      return jsQR(imageData.data, width, height)?.data ?? null;
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+      stream?.getTracks().forEach((track) => track.stop());
     }
 
-    // A hoisted function declaration (not a hook-tracked callback) so it can
-    // call itself for the next frame without a stale-closure lint concern.
-    function tick() {
+    // The full-size picture is checked, not a shrunk one, so small or slightly blurred codes
+    // are read too -- zxing-wasm's tryHarder mode is built for exactly this.
+    async function readWithZxing(video: HTMLVideoElement): Promise<string | null> {
+      const zxing = window.ZXingWASM;
+      if (!zxing || !ctx) return null;
+      const w = video.videoWidth, h = video.videoHeight;
+      if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+      ctx.drawImage(video, 0, 0);
+      const found = await zxing.readBarcodes(ctx.getImageData(0, 0, w, h), { formats: ["QRCode"], tryHarder: true, maxNumberOfSymbols: 1 });
+      return found[0]?.text || null;
+    }
+
+    async function tick() {
       if (stopped) return;
       const video = videoRef.current;
-      const canvas = canvasRef.current;
-      if (video && canvas && video.videoWidth && Date.now() >= pausedUntil && !busy) {
-        busy = true;
-        (async () => {
-          const scale = Math.min(1, DECODE_EDGE / Math.max(video.videoWidth, video.videoHeight));
-          const width = Math.round(video.videoWidth * scale);
-          const height = Math.round(video.videoHeight * scale);
-          canvas.width = width;
-          canvas.height = height;
-          const ctx = canvas.getContext("2d", { willReadFrequently: true });
-          if (!ctx) { busy = false; return; }
-          ctx.drawImage(video, 0, 0, width, height);
-
-          let code = await decode(canvas, width, height);
-          if (!code) {
-            // Nothing in the full frame -- try a digitally zoomed-in center crop, the same
-            // move a dedicated scanner's auto-zoom makes for a code that's small or far away.
-            const cw = Math.round(video.videoWidth * ZOOM_CROP_FRACTION);
-            const ch = Math.round(video.videoHeight * ZOOM_CROP_FRACTION);
-            const cx = (video.videoWidth - cw) / 2, cy = (video.videoHeight - ch) / 2;
-            canvas.width = width; canvas.height = height;
-            ctx.drawImage(video, cx, cy, cw, ch, 0, 0, width, height);
-            code = await decode(canvas, width, height);
+      if (video && video.readyState >= 2 && video.videoWidth && Date.now() >= pausedUntil) {
+        try {
+          const f = frameCount++;
+          let text: string | null = null;
+          if (native) {
+            const hit = await native.detect(video);
+            text = hit[0]?.rawValue || null;
           }
+          // With a native reader, zxing is the second opinion on every 3rd frame (it's the
+          // slower of the two); without one, it checks every frame on its own.
+          if (!text && (!native || f % 3 === 2)) text = await readWithZxing(video);
 
-          if (code) {
+          if (text && !stopped) {
+            if (navigator.vibrate) navigator.vibrate(80);
             if (!continuousRef.current) {
-              stopped = true;
-              stream?.getTracks().forEach((track) => track.stop());
-              onDecodeRef.current(code);
+              stop();
+              onDecodeRef.current(text);
               return;
             }
             // Keep the camera running -- count this one hit, then ignore the same
@@ -124,12 +143,13 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
             pausedUntil = Date.now() + RESCAN_COOLDOWN_MS;
             setJustScanned(true);
             setTimeout(() => setJustScanned(false), 350);
-            onDecodeRef.current(code);
+            onDecodeRef.current(text);
           }
-          busy = false;
-        })();
+        } catch {
+          // Try again on the next frame.
+        }
       }
-      frame = requestAnimationFrame(tick);
+      if (!stopped) timer = setTimeout(tick, 10);
     }
 
     (async () => {
@@ -138,10 +158,9 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
           throw new Error("NO_CAMERA_API");
         }
         const opened = await navigator.mediaDevices.getUserMedia({
-          // "environment" = rear camera on a phone; desktops fall back to the only one. A
-          // higher requested resolution gives the decoder more pixels per QR module to work
-          // with on a small printed label -- the browser clamps to whatever the camera has.
-          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+          // "environment" = rear camera on a phone; desktops fall back to the only one. Full HD
+          // + continuous focus is what makes this quick, same as a dedicated scanner app.
+          video: { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
           audio: false,
         });
         if (stopped) {
@@ -151,23 +170,14 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
         stream = opened;
         const [track] = opened.getVideoTracks();
         if (track && "applyConstraints" in track) {
-          // Continuous autofocus where supported, so it keeps hunting for focus instead of
-          // locking once and leaving a close-up label blurry.
           void track.applyConstraints({ advanced: [{ focusMode: "continuous" } as MediaTrackConstraintSet] }).catch(() => undefined);
-          // Nudge the hardware zoom in a bit by default, like a dedicated scanner framing in
-          // on the code -- only where the device actually exposes a zoom range.
-          const caps = "getCapabilities" in track ? (track.getCapabilities() as MediaTrackCapabilities & { zoom?: { min: number; max: number } }) : null;
-          if (caps?.zoom) {
-            const target = caps.zoom.min + (caps.zoom.max - caps.zoom.min) * 0.3;
-            void track.applyConstraints({ advanced: [{ zoom: target } as MediaTrackConstraintSet] }).catch(() => undefined);
-          }
         }
         if (videoRef.current) {
           videoRef.current.srcObject = opened;
           await videoRef.current.play().catch(() => undefined);
         }
         setStarting(false);
-        frame = requestAnimationFrame(tick);
+        tick();
       } catch (err) {
         if (stopped) return;
         const name = err instanceof Error ? err.name : "";
@@ -185,9 +195,7 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
     // Release the camera on unmount (e.g. Cancel, or the parent closing this
     // view) or if the effect re-runs.
     return () => {
-      stopped = true;
-      if (frame !== null) cancelAnimationFrame(frame);
-      stream?.getTracks().forEach((track) => track.stop());
+      stop();
     };
   }, []);
 
@@ -222,7 +230,6 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
           <div className={`pointer-events-none absolute inset-8 rounded-lg border-2 transition-colors ${justScanned ? "border-success bg-success/20" : "border-white/70"}`} />
         </div>
       )}
-      <canvas ref={canvasRef} className="hidden" />
 
       {error && (
         <div className="flex items-start gap-2 rounded-lg border border-warning/25 bg-warning-subtle px-3.5 py-3 text-sm text-warning">
