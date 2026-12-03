@@ -528,7 +528,7 @@ async function handleProductCreate(token: string, actor: string, ctx: Ctx, data:
     try {
       const { buildQrLabelPdf } = await import("./qr-pdf");
       const { saveQrLabelPdf } = await import("./qr-drive");
-      const pdfBytes = await buildQrLabelPdf({ code: sku, name, conversion: conv });
+      const pdfBytes = await buildQrLabelPdf({ code: sku, conversion: conv });
       const saved = await saveQrLabelPdf(name, pdfBytes);
       await updateRow(token, "PRODUCTS", "ProductID", id, { "QR Code": saved.url });
     } catch (err) {

@@ -9,19 +9,19 @@ import { Button } from "@/components/ui/button";
 import { norm, type Product } from "@/lib/catalogue";
 
 // Label sizes in millimetres and points: tubes are small, bottles medium, tubs and cans large.
-// The QR itself stays small relative to the label -- most products here are small tubes/bottles,
-// and the code only needs to be big enough for a phone camera to read at arm's length.
+// No product name goes on the label at all -- just the QR and its SKU code underneath, small --
+// so the label itself stays tiny; a product is identified off it by the printed file's own name.
 const SIZES = {
-  S: { label: "Small 30 × 20 mm", w: 30, h: 20, qr: 11, name: 5.5, id: 5 },
-  M: { label: "Medium 50 × 30 mm", w: 50, h: 30, qr: 16, name: 8, id: 7 },
-  L: { label: "Large 70 × 40 mm", w: 70, h: 40, qr: 22, name: 10, id: 8 },
+  S: { label: "Small 14 × 16 mm", w: 14, h: 16, qr: 11, code: 4.5 },
+  M: { label: "Medium 18 × 20 mm", w: 18, h: 20, qr: 15, code: 5.5 },
+  L: { label: "Large 24 × 27 mm", w: 24, h: 27, qr: 20, code: 6.5 },
 } as const;
 type Size = keyof typeof SIZES;
 
 /** Suggest a size from how much one pack holds; the person can change it. */
 const suggest = (p: Product): Size => (p.conversion <= 100 ? "S" : p.conversion <= 500 ? "M" : "L");
 
-interface Label { productId: string; code: string; name: string; copies: number; size: Size; dataUrl: string }
+interface Label { productId: string; code: string; copies: number; size: Size; dataUrl: string }
 
 /** One QR per product, printed once per physical tube or bottle. The copy count is editable --
  * it starts prefilled with how many are in stock right now as a convenient guess, but any
@@ -47,7 +47,7 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
     setGenerating(true);
     const next = await Promise.all(products.filter((p) => copiesOf(p) > 0).map(async (p) => {
       const code = p.sku || p.id;
-      return { productId: p.id, code, name: p.name, copies: copiesOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 0, width: 400 }) };
+      return { productId: p.id, code, copies: copiesOf(p), size: sizeOf(p), dataUrl: await QRCode.toDataURL(code, { margin: 0, width: 400 }) };
     }));
     setGenerating(false);
     setLabels(next);
@@ -96,11 +96,8 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
           return (
             <div key={`${l.productId}-${i}`} className="qr-label" style={{ width: `${s.w}mm`, height: `${s.h}mm` }}>
               {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={l.dataUrl} alt={`QR code for ${l.name}`} style={{ width: `${s.qr}mm`, height: `${s.qr}mm` }} />
-              <div className="qr-label-text">
-                <p style={{ fontSize: `${s.name}pt` }}>{l.name}</p>
-                <p style={{ fontSize: `${s.id}pt` }}>{l.code}</p>
-              </div>
+              <img src={l.dataUrl} alt={`QR code ${l.code}`} style={{ width: `${s.qr}mm`, height: `${s.qr}mm` }} />
+              <p className="qr-label-code" style={{ fontSize: `${s.code}pt` }}>{l.code}</p>
             </div>
           );
         }))}

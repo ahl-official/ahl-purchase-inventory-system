@@ -244,9 +244,11 @@
 .qr-label {
   box-sizing: border-box;
   display: flex;
+  flex-direction: column;
   align-items: center;
-  gap: 1.5mm;
-  padding: 1.5mm;
+  justify-content: center;
+  gap: 0.8mm;
+  padding: 0.8mm;
   border: 0.2mm solid #999;
   overflow: hidden;
   break-inside: avoid;
@@ -255,20 +257,11 @@
   flex: none;
   image-rendering: pixelated;
 }
-.qr-label-text {
-  min-width: 0;
-  line-height: 1.15;
-  color: #000;
-}
-.qr-label-text p {
+.qr-label-code {
   margin: 0;
-}
-.qr-label-text p:first-child {
-  font-weight: 700;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
+  line-height: 1;
+  color: #000;
+  white-space: nowrap;
 }
 @media print {
   @page {
