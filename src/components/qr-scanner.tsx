@@ -17,6 +17,11 @@ interface QrScannerProps {
  * count several times before the person moves to the next item. */
 const RESCAN_COOLDOWN_MS = 1200;
 
+/** How long the green "scanned" flash holds before a single (non-continuous) scan actually
+ * closes the camera and hands the code back -- long enough to register as a flash, short
+ * enough not to feel like a delay. */
+const FLASH_MS = 220;
+
 /** zxing-wasm (loaded from a CDN, like the phone's own BarcodeDetector it backs up) reads a QR
  * code the pure-JS jsQR decoder used to miss -- small, tilted, slightly blurred, held further
  * from the camera. Loaded once per page, shared by every scanner instance. */
@@ -133,15 +138,22 @@ export function QrScanner({ onDecode, onClose, continuous }: QrScannerProps) {
 
           if (text && !stopped) {
             if (navigator.vibrate) navigator.vibrate(80);
+            setJustScanned(true);
             if (!continuousRef.current) {
-              stop();
-              onDecodeRef.current(text);
+              // Stop decoding right away, but hold the camera open for one more beat so the
+              // green flash is actually visible before the view closes -- closing instantly
+              // (as this used to) gave no visual confirmation the scan even worked.
+              stopped = true;
+              clearTimeout(timer);
+              setTimeout(() => {
+                stream?.getTracks().forEach((track) => track.stop());
+                onDecodeRef.current(text);
+              }, FLASH_MS);
               return;
             }
             // Keep the camera running -- count this one hit, then ignore the same
             // still-in-frame code for a bit before the next physical item can register.
             pausedUntil = Date.now() + RESCAN_COOLDOWN_MS;
-            setJustScanned(true);
             setTimeout(() => setJustScanned(false), 350);
             onDecodeRef.current(text);
           }
