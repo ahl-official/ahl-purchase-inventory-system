@@ -82,6 +82,12 @@ export function QrLabels({ products, preset, balanceOf }: { products: Product[];
         <Button type="button" className="min-h-11" disabled={!total || generating} onClick={() => void generate()}><Printer className="size-4" />{generating ? "Generating…" : "Generate & print"}</Button>
       </div>
     </Panel>
+    {/* Printing exactly one label (one product, one copy): make the printed page itself that
+        small, instead of one tiny label lost in the middle of a full A4/Letter sheet. */}
+    {labels && labels.length === 1 && labels[0].copies === 1 && createPortal(
+      <style>{`@media print { @page { size: ${SIZES[labels[0].size].w}mm ${SIZES[labels[0].size].h}mm; margin: 0; } }`}</style>,
+      document.head
+    )}
     {/* Rendered straight into <body> so printing can hide everything else without leaving blank pages. */}
     {labels && createPortal(
       <div id="qr-print-root">

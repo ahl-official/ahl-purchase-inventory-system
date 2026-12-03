@@ -102,6 +102,7 @@ function ProductRow({
         <p className="mt-0.5 text-xs text-muted-foreground">
           {product.id}
           {product.sku && <> · SKU {product.sku}</>}
+          {product.qrCodeUrl && <> · <a href={product.qrCodeUrl} target="_blank" rel="noopener noreferrer" className="text-brand hover:underline">QR label</a></>}
           {cat && <> · {cat.name}</>}
           {vendor && <> · {vendor.name}</>}
           <> · {product.purchaseUom} → {product.uom}</>

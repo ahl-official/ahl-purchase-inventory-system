@@ -243,7 +243,7 @@ function getCatalogue(ctx: Ctx, includeInactive = false) {
       cost: Number(r.Cost) || 0, unitPrice: Number(r["Unit Price (Rs)"]) || 0, reorderLevel: Number(r.ReorderLevel) || 0, balance: null,
       active: isTruthy(r.Active),
       brandNew: String(r["Brand New"] || ""), referenceNumber: String(r["Reference Number"] || ""), length: String(r["Length"] || ""), size: String(r["Size"] || ""),
-      sku: String(r["SKU"] || ""),
+      sku: String(r["SKU"] || ""), qrCodeUrl: String(r["QR Code"] || ""),
     })),
     people: ctx.people.filter((r) => isTruthy(r.Active)).map((r) => ({ id: r.UserID, name: r.Name, role: appRole(r.Role) || r.Role, locationId: r.LocationID })),
     categories: list("CATEGORY"), vendors: list("VENDOR"), locations: list("LOCATION"), receivers: list("RECEIVER"), recipients: list("RECIPIENT"),
