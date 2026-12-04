@@ -11,7 +11,7 @@ import { findByScanCode, type Catalogue } from '@/lib/catalogue';
 import { cn } from '@/lib/utils';
 
 export interface FmsHandover {
-  handoverId: string; date: string; category: string; investmentLevel?: string; productName: string; qtyGiven: number;
+  handoverId: string; date: string; category: string; investmentLevel?: string; productName: string; qrCode?: string; qtyGiven: number;
   technician: string; clientName: string; service: string; handoverCheck: string; handoverTimestamp: string;
   appliedToClient: string; appliedTimestamp: string; qtyOnBill: number | null; billTally: string;
   billNo: string; billProofPhoto: string; billProofStatus: string; billTallyTimestamp: string;
@@ -25,6 +25,9 @@ interface BasketLine {
   id: number;
   productId: string;
   qtyGiven: string;
+  /** Whether this line's product was picked by scanning its QR label -- gates writing the
+   * product's QR link into the tracker's "QR" column (see FmsLineInput.scanned). */
+  scanned: boolean;
 }
 
 function todayISO() {
@@ -111,7 +114,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
   const [error, setError] = useState('');
 
   // Form states: Multi-product line basket
-  const [lines, setLines] = useState<BasketLine[]>([{ id: 1, productId: '', qtyGiven: '1' }]);
+  const [lines, setLines] = useState<BasketLine[]>([{ id: 1, productId: '', qtyGiven: '1', scanned: false }]);
   const [technician, setTechnician] = useState('');
   const [otherTechnician, setOtherTechnician] = useState('');
   const [clientName, setClientName] = useState('');
@@ -149,7 +152,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
   const technicians = Array.from(new Set(catalogue.people.filter(p => p.role === 'Technician').map(p => p.name)));
 
   const addLine = () => {
-    setLines(prev => [...prev, { id: Date.now() + Math.random(), productId: '', qtyGiven: '1' }]);
+    setLines(prev => [...prev, { id: Date.now() + Math.random(), productId: '', qtyGiven: '1', scanned: false }]);
   };
 
   const removeLine = (id: number) => {
@@ -166,7 +169,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
     const found = findByScanCode(catalogue.products, code);
     if (!found) { setScanError("That code doesn't match a known product."); setScanningLineId(null); return; }
     setScanError('');
-    updateLine(lineId, { productId: found.id });
+    updateLine(lineId, { productId: found.id, scanned: true });
     if (!category) setCategory(guessFmsCategory(found.productType));
     setScanningLineId(null);
   };
@@ -230,6 +233,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
         productId: l.productId,
         productName: p?.name || '',
         qtyGiven: Number(l.qtyGiven),
+        scanned: l.scanned,
       };
     });
 
@@ -243,7 +247,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
     });
 
     if (ok) {
-      setLines([{ id: 1, productId: '', qtyGiven: '1' }]);
+      setLines([{ id: 1, productId: '', qtyGiven: '1', scanned: false }]);
       setTechnician('');
       setOtherTechnician('');
       setClientName('');
@@ -450,7 +454,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                             categories={catalogue.categories}
                             onCreated={onCatalogueChange}
                             onChange={id => {
-                              updateLine(line.id, { productId: id });
+                              updateLine(line.id, { productId: id, scanned: false });
                               const found = catalogue.products.find(x => x.id === id);
                               if (!category && found) setCategory(guessFmsCategory(found.productType));
                             }}
@@ -494,6 +498,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                           {isSell && (
                             <span>· Ref {pObj.referenceNumber || '—'} · {pObj.length || '—'} · {pObj.size || '—'}</span>
                           )}
+                          {line.scanned && <span className="text-success font-medium">· Scanned — its QR will be recorded on this handover</span>}
                         </div>
                       )}
                       </>}
@@ -610,7 +615,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                           const unit = catalogue.products.find(x => x.name === h.productName)?.purchaseUom || '';
                           return (
                             <li key={h.handoverId} className="py-2 flex items-center justify-between">
-                              <span>{h.skuCode && <span className="font-mono text-xs text-muted-foreground">{h.skuCode} · </span>}{h.productName} · <strong>{h.qtyGiven} {unit}</strong></span>
+                              <span>{h.skuCode && <span className="font-mono text-xs text-muted-foreground">{h.skuCode} · </span>}{h.productName} · <strong>{h.qtyGiven} {unit}</strong>{h.qrCode && <> · <a href={h.qrCode} target="_blank" rel="noopener noreferrer" className="text-brand hover:underline">QR</a></>}</span>
                               <span className="text-xs text-muted-foreground font-mono">{h.handoverId}</span>
                             </li>
                           );
@@ -815,6 +820,7 @@ export function FmsRetail({ catalogue, stock, locationId, busy, onSubmit, onCata
                   {h.skuCode && <span className="font-mono text-xs text-muted-foreground">{h.skuCode} · </span>}
                   <span className="font-medium text-foreground">{h.productName}</span>
                   <span className="text-muted-foreground"> · Qty: {h.qtyGiven} · {h.technician} · {h.clientName}</span>
+                  {h.qrCode && <a href={h.qrCode} target="_blank" rel="noopener noreferrer" className="ml-2 text-xs text-brand font-medium hover:underline">QR</a>}
                   {h.billNo && <span className="ml-2 text-xs text-brand font-medium">Bill #{h.billNo}</span>}
                 </div>
                 <Badge text={h.finalStatus} tone="closed" />
