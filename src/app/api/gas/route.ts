@@ -15,6 +15,7 @@ import { callAppsScript, type AppsScriptAction } from "@/lib/api";
 import { readDirect, DIRECT_READ_ACTIONS, type DirectReadAction } from "@/lib/sheets-direct";
 import { writeDirect, DIRECT_WRITE_ACTIONS, type DirectWriteAction } from "@/lib/sheets-write";
 import { readFms, writeFms, DIRECT_FMS_READ_ACTIONS, DIRECT_FMS_WRITE_ACTIONS, type DirectFmsReadAction, type DirectFmsWriteAction } from "@/lib/sheets-fms";
+import { readSalon, writeSalon, DIRECT_SALON_READ_ACTIONS, DIRECT_SALON_WRITE_ACTIONS, type DirectSalonReadAction, type DirectSalonWriteAction } from "@/lib/sheets-salon";
 
 /** fms.billTally alone chains loadContext() (the whole main sheet) + the FMS sheet's own
  * read/write + a multi-step Drive upload (JWT mint, folder lookups, the upload itself) --
@@ -34,6 +35,12 @@ function isDirectFmsReadAction(action: AppsScriptAction): action is DirectFmsRea
 }
 function isDirectFmsWriteAction(action: AppsScriptAction): action is DirectFmsWriteAction {
   return (DIRECT_FMS_WRITE_ACTIONS as readonly string[]).includes(action);
+}
+function isDirectSalonReadAction(action: AppsScriptAction): action is DirectSalonReadAction {
+  return (DIRECT_SALON_READ_ACTIONS as readonly string[]).includes(action);
+}
+function isDirectSalonWriteAction(action: AppsScriptAction): action is DirectSalonWriteAction {
+  return (DIRECT_SALON_WRITE_ACTIONS as readonly string[]).includes(action);
 }
 
 /** `CODE: message` -> {error, message}, the same split Code.gs does for a thrown handler error. */
@@ -100,6 +107,8 @@ const ACTION_ROLES: Record<SessionAction, string[]> = {
   "fms.billTally": ["PurchaseCoordinator", "ProductDistributor", "Admin"],
   "fms.investigate": ["PurchaseCoordinator", "ProductDistributor", "Admin"],
   "fms.return": ["PurchaseCoordinator", "ProductDistributor", "Admin"],
+  "salon.list": ["PurchaseCoordinator", "ProductDistributor", "Admin"],
+  "salon.updateStatus": ["PurchaseCoordinator", "ProductDistributor", "Admin"],
 };
 
 function isKnownAction(value: unknown): value is SessionAction {
@@ -207,6 +216,30 @@ export async function POST(request: Request) {
       return NextResponse.json({ ok: true, data: data_ }, { status: 200 });
     } catch (err) {
       console.error(`[POST /api/gas] writeFms failed for ${action}:`, err);
+      const raw = err instanceof Error ? err.message : String(err);
+      return NextResponse.json({ ok: false, ...splitError(raw) }, { status: 200 });
+    }
+  }
+
+  // Salon stock lives entirely in its own spreadsheet (see sheets-salon.ts), fed by an Apps
+  // Script bridge on the AHL mens and ALC womens IMS sheets -- Apps Script here has no concept
+  // of it, so these never fall through either.
+  if (isDirectSalonReadAction(action)) {
+    try {
+      const data_ = await readSalon(action, actor);
+      return NextResponse.json({ ok: true, data: data_ }, { status: 200 });
+    } catch (err) {
+      console.error(`[POST /api/gas] readSalon failed for ${action}:`, err);
+      const raw = err instanceof Error ? err.message : String(err);
+      return NextResponse.json({ ok: false, ...splitError(raw) }, { status: 200 });
+    }
+  }
+  if (isDirectSalonWriteAction(action)) {
+    try {
+      const data_ = await writeSalon(action, actor, (data as Record<string, unknown>) ?? {});
+      return NextResponse.json({ ok: true, data: data_ }, { status: 200 });
+    } catch (err) {
+      console.error(`[POST /api/gas] writeSalon failed for ${action}:`, err);
       const raw = err instanceof Error ? err.message : String(err);
       return NextResponse.json({ ok: false, ...splitError(raw) }, { status: 200 });
     }

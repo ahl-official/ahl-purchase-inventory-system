@@ -57,7 +57,9 @@ export type AppsScriptAction =
   | "fms.applied"
   | "fms.billTally"
   | "fms.investigate"
-  | "fms.return";
+  | "fms.return"
+  | "salon.list"
+  | "salon.updateStatus";
 
 export interface AppsScriptPayload<T = unknown> {
   action: AppsScriptAction;
