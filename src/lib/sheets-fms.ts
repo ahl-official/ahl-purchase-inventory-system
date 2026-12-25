@@ -24,7 +24,7 @@
 import { createSign, randomUUID } from "node:crypto";
 import { loadContext, getUser, getProduct, appRole, isTruthy, serialToIso, actorLocation, computeBalanceFromRows, computePendingHandoverOutFromRows, type Ctx } from "./sheets-direct";
 import { saveBillPhoto, type BillPhotoInput } from "./drive-write";
-import { recordFmsRetailDeduction } from "./sheets-write";
+import { recordFmsRetailDeductionBatch } from "./sheets-write";
 
 const FMS_TAB = "FMS Tracker";
 const FMS_DATA_START_ROW = 5;
@@ -302,43 +302,58 @@ async function handleFmsCreate(token: string, headers: string[], rows: FmsRow[],
   const category = String(data.category || "").trim();
   const service = String(data.service || "").trim();
 
-  for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i];
-    const rowNumber = allocatedRows[i];
+  // Build every line's identity (handoverId, display fields) before the single batched
+  // deduction call below -- recordFmsRetailDeductionBatch writes all lines' ledger rows in
+  // one values:append (one sort) and fires every audit write in parallel, instead of the
+  // per-line sequential appendRow+auditWrite that used to pay for a full LEDGER resort per
+  // product and could run the whole request past Vercel's function timeout on a big handover.
+  const lineMeta = rawLines.map((line) => {
     const productId = String(line.productId).trim();
     const productName = String(line.productName).trim();
     const qtyGiven = Number(line.qtyGiven);
-
     const product = getProduct(ctx, productId)!;
     const type = product.ProductType === "Sell" ? "Sell" : "Retail";
-    const skuCode = String(product["SKU"] || "").trim();
-    const qrCode = line.scanned ? String(product["QR Code"] || "").trim() : "";
+    return {
+      productId, productName, qtyGiven, product, type,
+      skuCode: String(product["SKU"] || "").trim(),
+      qrCode: line.scanned ? String(product["QR Code"] || "").trim() : "",
+      handoverId: `FMS-${randomUUID().slice(0, 8).toUpperCase()}`,
+    };
+  });
+
+  const deductions = await recordFmsRetailDeductionBatch(
+    actor,
+    ctx,
+    lineMeta.map((m) => ({
+      productId: m.productId,
+      qty: m.qtyGiven,
+      notes: `FMS handover for ${clientName}`,
+      handoverId: m.handoverId,
+      date: data.date as string | undefined,
+    }))
+  );
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const rowNumber = allocatedRows[i];
+    const m = lineMeta[i];
+    const product = m.product;
     const brandNew = String(product["Brand New"] || "").trim();
     const referenceNumber = String(product["Reference Number"] || "").trim();
     const length = String(product["Length"] || "").trim();
     const size = String(product["Size"] || "").trim();
-    const handoverId = `FMS-${randomUUID().slice(0, 8).toUpperCase()}`;
-
-    const deduction = await recordFmsRetailDeduction(actor, ctx, {
-      productId,
-      qty: qtyGiven,
-      notes: `FMS handover for ${clientName}`,
-      handoverId,
-      date: data.date as string | undefined,
-    });
 
     fmsWrites.push({
       rowNumber,
       values: {
-        "Handover ID": handoverId, Date: serialDate, Category: category,
-        "Investment Level": "", "SKU Code": skuCode, "Product Name": productName, "QR": qrCode, "Qty Given": qtyGiven,
-        Technician: technician, "Client Name": clientName, Service: service, Type: type,
-        ...(type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
+        "Handover ID": m.handoverId, Date: serialDate, Category: category,
+        "Investment Level": "", "SKU Code": m.skuCode, "Product Name": m.productName, "QR": m.qrCode, "Qty Given": m.qtyGiven,
+        Technician: technician, "Client Name": clientName, Service: service, Type: m.type,
+        ...(m.type === "Sell" ? { "Brand New": brandNew, "Reference Number": referenceNumber, Length: length, Size: size } : {}),
         "Handover Check": "Handover OK",
       },
     });
 
-    created.push({ handoverId, rowNumber, newBalance: deduction.newBalance });
+    created.push({ handoverId: m.handoverId, rowNumber, newBalance: deductions[i].newBalance });
   }
 
   // Write all FMS tracker rows in a single atomic batchUpdate call

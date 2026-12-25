@@ -1418,32 +1418,58 @@ async function handleServiceRecord(token: string, actor: string, ctx: Ctx, data:
  * product handed out through that separate FMS tracker still moves real inventory here --
  * stored as a RETAIL_SALE ledger row (same Type the old retail-sale form used), so existing
  * history filters and the monthly inventory report keep recognizing it with no extra plumbing.
+ *
+ * Records one RETAIL_SALE ledger row per FMS handover line, for several product lines at once.
+ * An earlier version awaited one appendRow (which re-sorts all of LEDGER) and one auditWrite per line,
+ * sequentially -- a multi-product FMS handover paid for N full-sheet sorts and 2N network round
+ * trips. As LEDGER grows, that sequential cost grows with it; a large enough handover plus a big
+ * enough sheet made this the actual cause of the Vercel function hitting its 60s ceiling (seen in
+ * production logs as a `fms.create` timeout, not a bug in any JSON parsing). This appends every
+ * line's ledger row in one values:append call (one sort) and fires every audit write in parallel,
+ * so the cost no longer scales with how many products are on the handover.
  */
-export async function recordFmsRetailDeduction(actor: string, ctx: Ctx, data: { productId: string; qty: number; notes?: string; handoverId: string; date?: string }): Promise<{ newBalance: number; uom: string; locationId: string }> {
+export async function recordFmsRetailDeductionBatch(
+  actor: string,
+  ctx: Ctx,
+  items: Array<{ productId: string; qty: number; notes?: string; handoverId: string; date?: string }>
+): Promise<Array<{ newBalance: number; uom: string; locationId: string }>> {
   const token = await getWriteAccessToken();
   const user = getUser(ctx, actor);
   if (!user || !isTruthy(user.Active)) throw new Error("FORBIDDEN: Your account could not be found or is inactive.");
   const locationId = actorLocation(ctx, actor);
-  const product = getProduct(ctx, data.productId);
-  if (!product) throw new Error(`UNKNOWN_PRODUCT: ${data.productId} is not in PRODUCTS.`);
-  // A retail handover is counted in whole bottles/packs (the purchase unit) -- the client
-  // walks out with a bottle, not "750 ml" -- so qty here is purchase units and gets converted
-  // to the stock unit (qtyBase) for the actual deduction, same convention the old
-  // stock.retailSale action used.
-  const qty = positiveQuantity(data.qty, product, false);
-  const qtyBase = qty * (Number(product.ConvFactor) || 1);
-  const balance = availableBalance(ctx, data.productId, locationId);
-  if (qtyBase > balance) throw new Error(`INSUFFICIENT_STOCK: ${balance} ${product.IssueUOM} on hand at ${locationId}, tried to give ${qty} ${product.PurchaseUOM} for FMS handover ${data.handoverId}.`);
 
-  const txnId = nextId("TXN");
-  const amount = qtyBase * (Number(product.Cost) || 0);
-  await appendRow(token, "LEDGER", {
-    TxnID: txnId, Date: dateToSerial(resolveTxnDate(data)), Type: "RETAIL_SALE", Direction: -1, ProductID: data.productId, Qty: qty,
-    UOM: product.PurchaseUOM || product.IssueUOM, QtyBase: qtyBase, LocationID: locationId, Amount: amount, Actor: actor, Status: "SOLD",
-    Notes: `FMS handover ${data.handoverId}${data.notes ? ` | ${data.notes}` : ""}`, ProductName: product.Name, TotalAmount: amount,
-  });
-  await auditWrite(token, actor, "fms.create", txnId, { productId: data.productId, qty, qtyBase, locationId, handoverId: data.handoverId });
-  return { newBalance: balance - qtyBase, uom: String(product.PurchaseUOM || product.IssueUOM), locationId };
+  const records: Record<string, unknown>[] = [];
+  const results: Array<{ newBalance: number; uom: string; locationId: string }> = [];
+
+  for (const item of items) {
+    const product = getProduct(ctx, item.productId);
+    if (!product) throw new Error(`UNKNOWN_PRODUCT: ${item.productId} is not in PRODUCTS.`);
+    const qty = positiveQuantity(item.qty, product, false);
+    const qtyBase = qty * (Number(product.ConvFactor) || 1);
+    // Same ctx-snapshot balance check as the single-item version: it does not account for an
+    // earlier line of the same product in this same batch, matching prior behavior exactly --
+    // the aggregate pre-check in handleFmsCreate already caught real insufficient-stock cases.
+    const balance = availableBalance(ctx, item.productId, locationId);
+    if (qtyBase > balance) throw new Error(`INSUFFICIENT_STOCK: ${balance} ${product.IssueUOM} on hand at ${locationId}, tried to give ${qty} ${product.PurchaseUOM} for FMS handover ${item.handoverId}.`);
+
+    const txnId = nextId("TXN");
+    const amount = qtyBase * (Number(product.Cost) || 0);
+    records.push({
+      TxnID: txnId, Date: dateToSerial(resolveTxnDate(item)), Type: "RETAIL_SALE", Direction: -1, ProductID: item.productId, Qty: qty,
+      UOM: product.PurchaseUOM || product.IssueUOM, QtyBase: qtyBase, LocationID: locationId, Amount: amount, Actor: actor, Status: "SOLD",
+      Notes: `FMS handover ${item.handoverId}${item.notes ? ` | ${item.notes}` : ""}`, ProductName: product.Name, TotalAmount: amount,
+    });
+    results.push({ newBalance: balance - qtyBase, uom: String(product.PurchaseUOM || product.IssueUOM), locationId });
+  }
+
+  await appendRows(token, "LEDGER", records);
+  await Promise.all(
+    records.map((r) =>
+      auditWrite(token, actor, "fms.create", String(r.TxnID), { productId: r.ProductID, qty: r.Qty, qtyBase: r.QtyBase, locationId, handoverId: r.Notes })
+    )
+  );
+
+  return results;
 }
 
 /** Ported 1:1 from Operations.gs processStockAdjustment. */
